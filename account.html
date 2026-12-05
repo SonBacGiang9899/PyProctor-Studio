@@ -1,0 +1,43 @@
+{% extends "base.html" %}
+{% block title %}Tài khoản của tôi - {{ app_name }}{% endblock %}
+{% block content %}
+<div class="container narrow">
+  <h1>Tài khoản của tôi</h1>
+  {% if msg %}<div class="alert ok" role="status">{{ msg }}</div>{% endif %}
+  {% if err %}<div class="alert err" role="alert">{{ err }}</div>{% endif %}
+
+  <div class="card">
+    <h2>Thông tin giáo viên</h2>
+    <p class="muted small">Tên đăng nhập: <b>{{ teacher.username }}</b> · Có {{ stats.exams }} đề thi, {{ stats.sessions }} phòng thi.
+      {% if teacher.last_login_at %}Đăng nhập gần nhất: {{ teacher.last_login_at|dt(false) }}.{% endif %}</p>
+    <form method="post" action="/account">
+      <input type="hidden" name="_csrf" value="{{ csrf_token }}">
+      <input type="hidden" name="action" value="profile">
+      <div class="grid c2">
+        <div class="field"><label for="full_name">Họ và tên</label>
+          <input type="text" id="full_name" name="full_name" value="{{ teacher.full_name }}" maxlength="80" required></div>
+        <div class="field"><label for="school">Trường / Đơn vị</label>
+          <input type="text" id="school" name="school" value="{{ teacher.school }}" maxlength="100"></div>
+      </div>
+      <button class="btn" type="submit">Lưu thông tin</button>
+    </form>
+  </div>
+
+  <div class="card">
+    <h2>Đổi mật khẩu</h2>
+    <form method="post" action="/account">
+      <input type="hidden" name="_csrf" value="{{ csrf_token }}">
+      <input type="hidden" name="action" value="password">
+      <div class="field"><label for="old">Mật khẩu hiện tại</label>
+        <input type="password" id="old" name="old" autocomplete="current-password" maxlength="128" required></div>
+      <div class="grid c2">
+        <div class="field"><label for="new">Mật khẩu mới <span class="muted small">(từ 8 ký tự)</span></label>
+          <input type="password" id="new" name="new" autocomplete="new-password" minlength="8" maxlength="128" required></div>
+        <div class="field"><label for="new2">Nhập lại mật khẩu mới</label>
+          <input type="password" id="new2" name="new2" autocomplete="new-password" minlength="8" maxlength="128" required></div>
+      </div>
+      <button class="btn" type="submit">Đổi mật khẩu</button>
+    </form>
+  </div>
+</div>
+{% endblock %}

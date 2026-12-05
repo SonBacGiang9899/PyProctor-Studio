@@ -1,0 +1,23 @@
+{% extends "base.html" %}
+{% block title %}Đăng nhập giáo viên - {{ app_name }}{% endblock %}
+{% block content %}
+<div class="container narrow">
+  <div class="card auth-card">
+    <h1>Đăng nhập giáo viên</h1>
+    <p class="muted small">Mỗi giáo viên có tài khoản riêng. Đề thi và kết quả chỉ mình bạn nhìn thấy.</p>
+    {% if error %}<div class="alert err" role="alert">{{ error }}</div>{% endif %}
+    <form method="post" action="/login">
+      <input type="hidden" name="_csrf" value="{{ form_csrf }}">
+      <input type="hidden" name="next" value="{{ next }}">
+      <div class="field"><label for="username">Tên đăng nhập</label>
+        <input type="text" id="username" name="username" value="{{ username }}" autocomplete="username"
+               autocapitalize="none" spellcheck="false" maxlength="60" autofocus required></div>
+      <div class="field"><label for="password">Mật khẩu</label>
+        <input type="password" id="password" name="password" autocomplete="current-password" maxlength="128" required></div>
+      <button class="btn block lg" type="submit">Đăng nhập</button>
+    </form>
+    <p class="center mt small">Chưa có tài khoản? <a href="/register">Đăng ký giáo viên mới</a></p>
+    <p class="center small muted">Thí sinh không cần đăng nhập — <a href="/">vào phòng thi tại đây</a>.</p>
+  </div>
+</div>
+{% endblock %}
