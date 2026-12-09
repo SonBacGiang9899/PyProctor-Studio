@@ -1,0 +1,51 @@
+{% extends "base.html" %}
+{% block title %}Mở phòng thi - {{ exam.title }}{% endblock %}
+{% block content %}
+<div class="container narrow">
+  <a href="/teacher" class="small">← Quay lại kho đề</a>
+  <h1>Cấu hình luật thi &amp; mở phòng</h1>
+  <div class="card mb">
+    <b>{{ exam.title }}</b>
+    <div class="muted small">{{ exam.subject or 'Chưa nhập môn' }} · {{ qn }} câu · tổng {{ '%g'|format(pts) }} điểm gốc</div>
+    <ul class="small" style="margin:8px 0 0;padding-left:20px">{% for sec in sections %}<li><b>Phần {{ sec.n }}. {{ sec.name }}</b>: {{ sec.count }} câu · {{ '%g'|format(sec.points) }} điểm gốc</li>{% endfor %}</ul>
+  </div>
+  <div class="card">
+    <input type="hidden" id="exam-id" value="{{ exam.exam_id }}">
+    <h3>⏱ Thời gian</h3>
+    <div class="field"><label for="o-duration">Thời gian làm bài của mỗi thí sinh (phút)</label>
+      <input type="number" id="o-duration" min="1" max="600" value="45">
+      <div class="row mt" style="gap:6px">{% for m in (10, 15, 30, 45, 60, 90) %}<button type="button" class="btn sm secondary" data-min="{{ m }}">{{ m }}'</button>{% endfor %}</div>
+      <div class="hint">Đồng hồ đếm ngược được tính trên máy chủ nên thí sinh không thể chỉnh giờ điện thoại để kéo dài thời gian.</div></div>
+    <div class="grid c2">
+      <div class="field"><label for="o-schedule">Hẹn giờ mở phòng (để trống = mở ngay)</label><input type="datetime-local" id="o-schedule"></div>
+      <div class="field"><label for="o-entry">Cho phép vào phòng trong (phút kể từ lúc mở)</label><input type="number" id="o-entry" min="0" max="1440" value="0">
+        <div class="hint">0 = không giới hạn. Hết hạn, không ai vào thêm được; phòng tự đóng khi mọi thí sinh đã nộp bài.</div></div>
+    </div>
+    <h3 class="mt">🔀 Chống nhìn bài</h3>
+    <label class="check mb"><input type="checkbox" id="o-shuffle" checked> <span>Xáo trộn riêng cho từng thí sinh: thứ tự câu hỏi <b>chỉ đảo trong từng phần</b> (các phần vẫn lần lượt Phần 1 → 2 → 3) và các phương án A, B, C, D của câu trắc nghiệm</span></label>
+    <h3>👁 Giám sát &amp; xử lý vi phạm</h3>
+    <div class="grid c2">
+      <div class="field"><label for="o-max">Số lần cảnh báo tối đa cho phép</label><input type="number" id="o-max" min="1" max="50" value="3">
+        <div class="hint">Vi phạm lần thứ (N+1) sẽ bị xử lý theo lựa chọn bên cạnh.</div></div>
+      <div class="field"><label>Khi vượt ngưỡng</label>
+        <label class="check"><input type="radio" name="enforce" value="flag" checked> Đánh dấu vi phạm nghiêm trọng</label>
+        <label class="check"><input type="radio" name="enforce" value="force"> Cưỡng chế thu bài ngay lập tức</label></div>
+    </div>
+    <h3 class="mt">📊 Kết quả</h3>
+    <div class="grid c2">
+      <div class="field"><label for="o-show">Hiển thị cho thí sinh sau khi nộp</label>
+        <select id="o-show">
+          <option value="full">Điểm số + đáp án chi tiết (bài luyện tập)</option>
+          <option value="score">Chỉ hiển thị điểm số</option>
+          <option value="hidden">Ẩn tất cả cho đến khi đóng phòng thi (thi chính thức)</option>
+        </select></div>
+      <div class="field"><label for="o-scale">Thang điểm</label><input type="number" id="o-scale" min="1" max="1000" step="any" value="10"></div>
+    </div>
+    <div id="o-error" class="alert err hidden"></div>
+    <button class="btn lg" id="o-submit">▶ Mở phòng thi &amp; tạo mã QR</button>
+  </div>
+</div>
+{% endblock %}
+{% block scripts %}
+<script src="{{ url_for('static', filename='js/teacher.js') }}"></script>
+{% endblock %}

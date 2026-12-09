@@ -1,0 +1,102 @@
+{% extends "base.html" %}
+{% block title %}Giám sát phòng {{ sess.room_code }} - {{ app_name }}{% endblock %}
+{% block content %}
+<div class="container">
+  <div class="card mb">
+    <div class="row between" style="align-items:flex-start;gap:20px">
+      <div style="flex:1;min-width:260px">
+        <div class="muted small">{{ exam.subject or 'Phòng thi' }}</div>
+        <h1 style="margin-bottom:4px">{{ exam.title }}</h1>
+        <div class="muted small">{{ sess.duration_mins }} phút · tối đa {{ sess.max_violations }} lần cảnh báo ·
+          {{ 'cưỡng chế thu bài khi vượt ngưỡng' if sess.enforce_mode == 'force' else 'đánh dấu vi phạm nghiêm trọng khi vượt ngưỡng' }} ·
+          {{ 'có đảo đề' if sess.shuffle_enabled else 'không đảo đề' }}</div>
+        <div class="mt row" style="gap:16px;align-items:center">
+          <div><div class="muted small">MÃ PHÒNG</div><div class="codebox" id="room-code">{{ sess.room_code }}</div></div>
+          <span id="room-state" class="badge b-ok">Đang mở</span>
+        </div>
+        <div class="field mt" style="margin-bottom:6px">
+          <label for="room-url">Đường link cho thí sinh</label>
+          <div class="row" style="gap:6px;flex-wrap:nowrap">
+            <input type="text" id="room-url" readonly value="{{ main_url }}">
+            <button class="btn secondary" id="btn-copy">Sao chép</button>
+          </div>
+        </div>
+        {% if urls|length > 1 %}
+        <div class="field" style="margin-bottom:0"><label for="ip-select">Địa chỉ mạng (chọn đúng mạng Wi-Fi của lớp)</label>
+          <select id="ip-select">{% for ip, u in urls.items() %}<option value="{{ ip }}">{{ ip }}</option>{% endfor %}</select></div>
+        {% endif %}
+      </div>
+      <div class="center">
+        <div class="qrbox" id="qr-box" title="Bấm để phóng to lên màn chiếu"><img id="qr-img" alt="Mã QR phòng thi" src="/teacher/session/{{ sess.session_id }}/qr.png?host={{ main_host }}"></div>
+        <div class="small muted mt">Bấm vào mã QR để chiếu</div>
+      </div>
+    </div>
+    <div class="row mt">
+      <button class="btn secondary" id="btn-sound">🔇 Bật âm thanh cảnh báo</button>
+      <button class="btn secondary" id="btn-broadcast">📢 Nhắn cả phòng</button>
+      <button class="btn secondary" id="btn-addall">⏱ Cộng thời gian cả phòng</button>
+      <a class="btn secondary" href="/teacher/session/{{ sess.session_id }}/report">📊 Báo cáo &amp; xuất Excel</a>
+      <span style="flex:1"></span>
+      <button class="btn danger" id="btn-close">■ Đóng phòng thi</button>
+    </div>
+  </div>
+
+  <div class="grid c4 mb">
+    <div class="stat"><div class="n" id="st-total">0</div><div class="t">Đã vào phòng</div></div>
+    <div class="stat s-ok"><div class="n" id="st-ok">0</div><div class="t">Đang làm bài bình thường</div></div>
+    <div class="stat s-warn"><div class="n" id="st-warn">0</div><div class="t">Đang có cảnh báo vi phạm</div></div>
+    <div class="stat s-done"><div class="n" id="st-done">0</div><div class="t">Đã nộp bài</div></div>
+  </div>
+
+  <div id="alerts"></div>
+
+  <div class="card">
+    <div class="row between mb">
+      <h2 style="margin:0">Danh sách thí sinh <span class="muted small" id="conn"></span></h2>
+      <input type="text" id="search" placeholder="Tìm theo mã / tên..." style="max-width:240px">
+    </div>
+    <div class="table-wrap"><table id="tbl">
+      <thead><tr><th>Mã số</th><th>Họ và tên</th><th>Vào lúc</th><th>Tiến độ</th><th>Còn lại</th><th>Vi phạm</th><th>Trạng thái</th><th>Thao tác</th></tr></thead>
+      <tbody id="rows"></tbody>
+    </table></div>
+    <p class="muted center" id="empty">Chưa có thí sinh nào vào phòng. Hãy chiếu mã QR hoặc gửi đường link cho lớp.</p>
+  </div>
+</div>
+
+<div class="qr-full" id="qr-full">
+  <div class="big">{{ sess.room_code }}</div>
+  <img id="qr-big" alt="QR" src="/teacher/session/{{ sess.session_id }}/qr.png?host={{ main_host }}">
+  <div class="muted" id="qr-url" style="font-size:1.1rem">{{ main_url }}</div>
+  <button class="btn secondary" id="qr-close">Đóng (Esc)</button>
+</div>
+
+<div class="modal" id="m-logs"><div class="box wide">
+  <h2 id="logs-title">Nhật ký vi phạm</h2>
+  <div class="table-wrap"><table><thead><tr><th>#</th><th>Thời điểm</th><th>Hành vi</th><th>Rời trang (giây)</th></tr></thead><tbody id="logs-body"></tbody></table></div>
+  <p class="muted" id="logs-empty">Chưa ghi nhận vi phạm nào.</p>
+  <div class="actions"><button class="btn secondary" data-close>Đóng</button></div>
+</div></div>
+
+<div class="modal" id="m-msg"><div class="box sm">
+  <h2 id="msg-title">Gửi thông điệp</h2>
+  <div class="field"><textarea id="msg-text" maxlength="500" placeholder="Ví dụ: Em vui lòng giữ nguyên màn hình bài thi."></textarea></div>
+  <div class="actions"><button class="btn secondary" data-close>Hủy</button><button class="btn" id="msg-send">Gửi</button></div>
+</div></div>
+
+<div class="modal" id="m-time"><div class="box sm">
+  <h2 id="time-title">Cộng thời gian</h2>
+  <div class="field"><label for="time-min">Số phút cộng thêm</label><input type="number" id="time-min" min="1" max="180" value="5"></div>
+  <div class="actions"><button class="btn secondary" data-close>Hủy</button><button class="btn" id="time-go">Cộng thời gian</button></div>
+</div></div>
+
+<div class="modal" id="m-confirm"><div class="box sm">
+  <h2 id="cf-title">Xác nhận</h2>
+  <p id="cf-text"></p>
+  <div class="actions"><button class="btn secondary" data-close>Hủy</button><button class="btn danger" id="cf-yes">Xác nhận</button></div>
+</div></div>
+{% endblock %}
+{% block scripts %}
+<script type="application/json" id="boot">{{ boot|tojson }}</script>
+<script src="{{ sio_url }}"></script>
+<script src="{{ url_for('static', filename='js/monitor.js') }}"></script>
+{% endblock %}

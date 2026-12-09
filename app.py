@@ -220,7 +220,15 @@ def normalize_ascii(s):
 # 3. CƠ SỞ DỮ LIỆU SQLITE (5 bảng cốt lõi)
 # --------------------------------------------------------------------------- #
 SCHEMA = """
--- >>> [V1-01] Vy · Mô-đun 1: Bảng Teachers <<<
+CREATE TABLE IF NOT EXISTS Teachers (
+    teacher_id    INTEGER PRIMARY KEY AUTOINCREMENT,
+    username      TEXT NOT NULL UNIQUE,
+    full_name     TEXT NOT NULL,
+    school        TEXT NOT NULL DEFAULT '',
+    password_hash TEXT NOT NULL,
+    created_at    REAL NOT NULL,
+    last_login_at REAL
+);
 
 CREATE TABLE IF NOT EXISTS Exams (
     exam_id      INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -244,7 +252,55 @@ CREATE TABLE IF NOT EXISTS Questions (
 );
 CREATE INDEX IF NOT EXISTS idx_questions_exam ON Questions(exam_id, position);
 
--- >>> [V1-02] Vy · Mô-đun 1: Bảng ExamSessions, Submissions, ViolationLogs <<<
+CREATE TABLE IF NOT EXISTS ExamSessions (
+    session_id      INTEGER PRIMARY KEY AUTOINCREMENT,
+    exam_id         INTEGER NOT NULL REFERENCES Exams(exam_id) ON DELETE CASCADE,
+    room_code       TEXT NOT NULL UNIQUE,
+    duration_mins   INTEGER NOT NULL,
+    shuffle_enabled INTEGER NOT NULL DEFAULT 1,
+    max_violations  INTEGER NOT NULL DEFAULT 3,
+    enforce_mode    TEXT NOT NULL DEFAULT 'flag',
+    show_result     TEXT NOT NULL DEFAULT 'full',
+    score_scale     REAL NOT NULL DEFAULT 10,
+    status          TEXT NOT NULL DEFAULT 'open',
+    start_time      REAL NOT NULL,
+    entry_closes_at REAL,
+    created_at      REAL NOT NULL,
+    closed_at       REAL
+);
+CREATE TABLE IF NOT EXISTS Submissions (
+    submission_id     INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_id        INTEGER NOT NULL REFERENCES ExamSessions(session_id) ON DELETE CASCADE,
+    student_code      TEXT NOT NULL,
+    student_name      TEXT NOT NULL,
+    student_class     TEXT NOT NULL DEFAULT '',
+    token             TEXT,
+    layout_json       TEXT NOT NULL DEFAULT '{}',
+    answers_json      TEXT NOT NULL DEFAULT '{}',
+    answered_count    INTEGER NOT NULL DEFAULT 0,
+    correct_count     INTEGER NOT NULL DEFAULT 0,
+    score             REAL,
+    violation_count   INTEGER NOT NULL DEFAULT 0,
+    last_violation_at REAL,
+    flagged           INTEGER NOT NULL DEFAULT 0,
+    extra_seconds     INTEGER NOT NULL DEFAULT 0,
+    status            TEXT NOT NULL DEFAULT 'in_progress',
+    submit_reason     TEXT NOT NULL DEFAULT '',
+    joined_at         REAL NOT NULL,
+    submitted_at      REAL,
+    UNIQUE(session_id, student_code)
+);
+CREATE INDEX IF NOT EXISTS idx_sub_session ON Submissions(session_id);
+CREATE TABLE IF NOT EXISTS ViolationLogs (
+    log_id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    submission_id     INTEGER NOT NULL REFERENCES Submissions(submission_id) ON DELETE CASCADE,
+    violation_type    TEXT NOT NULL,
+    occurred_at       REAL NOT NULL,
+    duration_away_sec REAL NOT NULL DEFAULT 0,
+    event_id          TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_vlog_sub ON ViolationLogs(submission_id);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_vlog_event ON ViolationLogs(submission_id, event_id) WHERE event_id IS NOT NULL;
 """
 
 
@@ -523,7 +579,30 @@ def student_questions(questions, layout):
     return out
 
 
-# >>> [V2-01] Vy · Mô-đun 2: Đồng hồ phòng thi: deadline_of, room_state, activate_if_due <<<
+def deadline_of(sub, sess):
+    return float(sub["joined_at"]) + int(sess["duration_mins"]) * 60 + int(sub["extra_seconds"])
+
+
+def room_state(sess, t=None):
+    t = time.time() if t is None else t
+    if sess["status"] == "closed":
+        return "closed"
+    if sess["status"] == "scheduled" and sess["start_time"] > t:
+        return "scheduled"
+    if sess["entry_closes_at"] and t > sess["entry_closes_at"]:
+        return "entry_closed"
+    return "open"
+
+
+def activate_if_due(c, sess):
+    if sess["status"] == "scheduled" and sess["start_time"] <= time.time():
+        c.execute("UPDATE ExamSessions SET status='open' WHERE session_id=? AND status='scheduled'", (sess["session_id"],))
+        return c.execute("SELECT * FROM ExamSessions WHERE session_id=?", (sess["session_id"],)).fetchone()
+    return sess
+
+
+_QCOUNT = {}
+_QCOUNT_LOCK = threading.Lock()
 
 
 def question_count(c, exam_id):
@@ -542,10 +621,169 @@ def exam_locked(c, exam_id):
     return c.execute("SELECT 1 FROM ExamSessions WHERE exam_id=? LIMIT 1", (exam_id,)).fetchone() is not None
 
 
-# >>> [V2-02] Vy · Mô-đun 2: Mạng LAN và mã QR <<<
+# --------------------------------------------------------------------------- #
+# 5. MẠNG LAN, MÃ QR
+# --------------------------------------------------------------------------- #
+def candidate_ips():
+    ips = []
+
+    def add(ip):
+        if ip and not ip.startswith("127.") and not ip.startswith("169.254.") and ip not in ips:
+            ips.append(ip)
+
+    for target in ("8.8.8.8", "10.255.255.255", "192.168.255.255", "172.16.255.255"):
+        s = None
+        try:
+            s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+            s.settimeout(0.3)
+            s.connect((target, 9))
+            add(s.getsockname()[0])
+        except OSError:
+            pass
+        finally:
+            if s:
+                s.close()
+    try:
+        for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+            add(info[4][0])
+    except OSError:
+        pass
+    return ips
 
 
-# >>> [V1-03] Vy · Mô-đun 1: Khởi tạo Flask, SocketIO, băm mật khẩu, phiên, CSRF, teacher_required <<<
+def primary_ip():
+    ips = candidate_ips()
+    return ips[0] if ips else "127.0.0.1"
+
+
+def room_url(room_code, host=None):
+    if PUBLIC_URL:
+        return f"{PUBLIC_URL}/r/{room_code}"
+    host = host or primary_ip()
+    return f"http://{host}:{SERVER_PORT}/r/{room_code}"
+
+
+def make_qr_png(text):
+    qr = qrcode.QRCode(error_correction=qrcode.constants.ERROR_CORRECT_M, box_size=12, border=3)
+    qr.add_data(text)
+    qr.make(fit=True)
+    img = qr.make_image(fill_color="black", back_color="white").convert("RGB")
+    buf = io.BytesIO()
+    img.save(buf, format="PNG")
+    buf.seek(0)
+    return buf
+
+
+# --------------------------------------------------------------------------- #
+# 6. ỨNG DỤNG FLASK + SOCKET.IO
+# --------------------------------------------------------------------------- #
+def load_secret_key():
+    try:
+        if SECRET_FILE.exists():
+            key = SECRET_FILE.read_text(encoding="utf-8").strip()
+            if len(key) >= 32:
+                return key
+    except OSError:
+        pass
+    key = secrets.token_hex(32)
+    try:
+        SECRET_FILE.write_text(key, encoding="utf-8")
+    except OSError:
+        pass
+    return key
+
+
+app = Flask(__name__, static_folder=str(BASE_DIR / "static"), template_folder=str(BASE_DIR / "templates"))
+app.config.update(
+    SECRET_KEY=load_secret_key(),
+    MAX_CONTENT_LENGTH=MAX_UPLOAD_MB * 1024 * 1024,
+    SESSION_COOKIE_HTTPONLY=True,
+    SESSION_COOKIE_SAMESITE="Lax",
+    SESSION_COOKIE_SECURE=PUBLIC_URL.startswith("https://"),
+    PERMANENT_SESSION_LIFETIME=timedelta(hours=12),
+)
+app.json.ensure_ascii = False
+app.jinja_env.filters["dt"] = fmt_dt
+app.jinja_env.filters["clock"] = fmt_clock
+
+_cors = None
+if CORS_ENV:
+    _cors = "*" if CORS_ENV == "*" else [x.strip() for x in CORS_ENV.split(",") if x.strip()]
+socketio = SocketIO(app, async_mode="threading", cors_allowed_origins=_cors,
+                    ping_interval=10, ping_timeout=25, max_http_buffer_size=200000)
+
+PW_METHOD = "pbkdf2:sha256:600000"          # tương thích mọi bản Python (không cần scrypt)
+DUMMY_HASH = generate_password_hash(secrets.token_hex(8), method=PW_METHOD)   # làm đều thời gian khi sai tên đăng nhập
+USERNAME_RE = re.compile(r"[a-z0-9][a-z0-9._@+\-]{2,59}")
+PASSWORD_MIN, PASSWORD_MAX = 8, 128
+
+
+def current_teacher():
+    """Giáo viên đang đăng nhập (dict) hoặc None. Đọc từ CSDL để tài khoản bị xóa là mất quyền ngay."""
+    if "_teacher" in g:
+        return g._teacher
+    t = None
+    tid = session.get("tid")
+    if tid:
+        with db() as c:
+            row = c.execute("SELECT * FROM Teachers WHERE teacher_id=?", (tid,)).fetchone()
+        if row is not None:
+            t = dict(row)
+        else:
+            session.pop("tid", None)
+    g._teacher = t
+    return t
+
+
+def tid():
+    t = current_teacher()
+    if not t:
+        raise ApiError("Bạn chưa đăng nhập.", 401, code="login")
+    return t["teacher_id"]
+
+
+def get_csrf():
+    tok = session.get("csrf")
+    if not tok:
+        tok = secrets.token_urlsafe(24)
+        session["csrf"] = tok
+    return tok
+
+
+def check_csrf():
+    sent = request.headers.get("X-CSRF-Token") or request.form.get("_csrf", "")
+    expected = session.get("csrf", "")
+    return bool(expected) and hmac.compare_digest(str(sent), str(expected))
+
+
+def teacher_required(fn):
+    """Bắt buộc đăng nhập tài khoản giáo viên; mọi thao tác ghi phải có mã chống CSRF."""
+    @wraps(fn)
+    def wrapper(*args, **kwargs):
+        if not current_teacher():
+            if request.path.startswith("/api/"):
+                return jsonify(ok=False, code="login",
+                               error="Phiên đăng nhập đã hết hạn, hãy đăng nhập lại."), 401
+            nxt = request.path if request.method == "GET" else "/teacher"
+            return redirect(url_for("login", next=nxt))
+        if request.method not in ("GET", "HEAD", "OPTIONS") and not check_csrf():
+            return jsonify(ok=False, error="Phiên làm việc đã hết hạn, hãy tải lại trang (F5)."), 400
+        return fn(*args, **kwargs)
+    return wrapper
+
+
+@app.context_processor
+def inject_globals():
+    t = current_teacher()
+    return {
+        "teacher": t,
+        "csrf_token": get_csrf() if t else "",
+        "app_name": APP_NAME,
+        "sio_url": url_for("static", filename="js/socket.io.min.js") if SIO_LOCAL.exists() else SIO_CDN,
+        "vlabels": VIOLATION_LABELS,
+        "qlabels": Q_TYPE_LABELS,
+    }
 
 
 # ---- quyền sở hữu: giáo viên chỉ truy cập được dữ liệu của chính mình ----
@@ -573,7 +811,80 @@ def own_submission(c, sub_id):
     return row
 
 
-# >>> [V1-04] Vy · Mô-đun 1: Chống dò mật khẩu (throttle) và tiêu đề bảo mật HTTP <<<
+# ---- chống dò mật khẩu: giới hạn số lần đăng nhập sai ----
+LOGIN_WINDOW = 600
+LOGIN_MAX_USER = 5
+LOGIN_MAX_IP = 25
+REGISTER_MAX_IP = 10
+_fail_log = {}
+_fail_lock = threading.Lock()
+
+
+def client_ip():
+    return (request.remote_addr or "?").replace("::ffff:", "")
+
+
+def _recent(key, now):
+    lst = [x for x in _fail_log.get(key, []) if now - x < LOGIN_WINDOW]
+    if lst:
+        _fail_log[key] = lst
+    else:
+        _fail_log.pop(key, None)
+    return lst
+
+
+def throttle_wait(ip, username):
+    """Số giây phải chờ nếu đã sai quá nhiều lần, 0 nếu được phép thử."""
+    now = time.time()
+    with _fail_lock:
+        if len(_fail_log) > 5000:
+            for k in list(_fail_log):
+                _recent(k, now)
+        for key, limit in ((f"u:{ip}:{username}", LOGIN_MAX_USER), (f"i:{ip}", LOGIN_MAX_IP)):
+            lst = _recent(key, now)
+            if len(lst) >= limit:
+                return int(lst[0] + LOGIN_WINDOW - now) + 1
+    return 0
+
+
+def throttle_fail(ip, username):
+    now = time.time()
+    with _fail_lock:
+        for key in (f"u:{ip}:{username}", f"i:{ip}"):
+            _fail_log.setdefault(key, []).append(now)
+
+
+def throttle_clear(ip, username):
+    with _fail_lock:
+        _fail_log.pop(f"u:{ip}:{username}", None)
+
+
+def register_throttled(ip):
+    now = time.time()
+    with _fail_lock:
+        lst = _recent(f"r:{ip}", now)
+        if len(lst) >= REGISTER_MAX_IP:
+            return True
+        _fail_log.setdefault(f"r:{ip}", []).append(now)
+    return False
+
+
+@app.after_request
+def security_headers(resp):
+    resp.headers.setdefault("X-Content-Type-Options", "nosniff")
+    resp.headers.setdefault("Referrer-Policy", "same-origin")
+    resp.headers.setdefault("X-Frame-Options", "DENY")
+    ctype = resp.headers.get("Content-Type", "")
+    if ctype.startswith("text/html"):
+        resp.headers["Cache-Control"] = "no-store"
+        resp.headers.setdefault(
+            "Content-Security-Policy",
+            "default-src 'self'; script-src 'self' https://cdn.jsdelivr.net; style-src 'self' 'unsafe-inline'; "
+            "img-src 'self' data: blob:; connect-src 'self' ws: wss:; media-src 'self'; "
+            "frame-ancestors 'none'; base-uri 'self'; form-action 'self'")
+    elif request.path.startswith("/api/"):
+        resp.headers["Cache-Control"] = "no-store"
+    return resp
 
 
 @app.errorhandler(ApiError)
@@ -606,7 +917,130 @@ def err500(_e):
     return _http_error(500, "Lỗi máy chủ", "Đã xảy ra lỗi không mong muốn. Xem cửa sổ dòng lệnh để biết chi tiết.")
 
 
-# >>> [V2-03] Vy · Mô-đun 2: Theo dõi trực tuyến, monitor_row, finalize_submission, close_session <<<
+# ---- theo dõi kết nối trực tuyến của thí sinh (bộ nhớ tạm) ----
+_online_lock = threading.Lock()
+_sid_to_sub = {}
+_sub_online = {}
+
+
+def set_online(sub_id, sid):
+    with _online_lock:
+        _sid_to_sub[sid] = sub_id
+        _sub_online.setdefault(sub_id, set()).add(sid)
+
+
+def set_offline(sid):
+    with _online_lock:
+        sub_id = _sid_to_sub.pop(sid, None)
+        if sub_id is None:
+            return None
+        sids = _sub_online.get(sub_id, set())
+        sids.discard(sid)
+        if not sids:
+            _sub_online.pop(sub_id, None)
+            return sub_id
+    return None
+
+
+_offline_since = {}
+
+
+def mark_offline_time(sub_id):
+    with _online_lock:
+        _offline_since[sub_id] = time.time()
+
+
+def log_offline_gap(sub_id):
+    """Khi thí sinh nối lại sau khi mất kết nối đủ lâu: ghi một dòng ghi chú để giám thị thấy (chống mẹo bật chế độ máy bay)."""
+    with _online_lock:
+        since = _offline_since.pop(sub_id, None)
+    if since is None:
+        return
+    gap = time.time() - since
+    if gap < OFFLINE_NOTE_MIN_SECS:
+        return
+    with db(write=True) as c:
+        sub = c.execute("SELECT * FROM Submissions WHERE submission_id=?", (sub_id,)).fetchone()
+        if not sub or sub["status"] != "in_progress":
+            return
+        cur = c.execute("INSERT OR IGNORE INTO ViolationLogs(submission_id, violation_type, occurred_at, duration_away_sec, event_id) "
+                        "VALUES (?,?,?,?,?)", (sub_id, "offline", since, round(gap, 1), f"off-{int(since)}"))
+        if cur.rowcount == 0:
+            return
+        session_id, name, code = sub["session_id"], sub["student_name"], sub["student_code"]
+    socketio.emit("alert", {"kind": "note", "id": sub_id, "code": code, "name": name, "type": "offline",
+                            "label": INFO_LABELS["offline"] + f" — {gap:.0f} giây", "count": 0, "max": 0,
+                            "exceeded": False, "action": None, "ts": time.time()}, to=f"mon:{session_id}")
+
+
+def is_online(sub_id):
+    with _online_lock:
+        return bool(_sub_online.get(sub_id))
+
+
+def monitor_row(sub, sess, qn):
+    done = sub["status"] != "in_progress"
+    return {
+        "id": sub["submission_id"], "code": sub["student_code"], "name": sub["student_name"],
+        "klass": sub["student_class"], "joined_at": sub["joined_at"],
+        "answered": sub["answered_count"], "total": qn,
+        "deadline": deadline_of(sub, sess), "violations": sub["violation_count"],
+        "max": sess["max_violations"], "last_violation_at": sub["last_violation_at"],
+        "status": sub["status"], "reason": sub["submit_reason"],
+        "reason_label": SUBMIT_REASON_LABELS.get(sub["submit_reason"], ""),
+        "flagged": bool(sub["flagged"]), "online": (not done) and is_online(sub["submission_id"]),
+        "score": sub["score"] if done else None, "extra": sub["extra_seconds"],
+    }
+
+
+def push_row(sub_id):
+    """Đẩy trạng thái mới nhất của một thí sinh lên bảng giám sát."""
+    try:
+        with db() as c:
+            sub = c.execute("SELECT * FROM Submissions WHERE submission_id=?", (sub_id,)).fetchone()
+            if not sub:
+                return
+            sess = c.execute("SELECT * FROM ExamSessions WHERE session_id=?", (sub["session_id"],)).fetchone()
+            row = monitor_row(sub, sess, question_count(c, sess["exam_id"]))
+            sid = sess["session_id"]
+        socketio.emit("student_update", row, to=f"mon:{sid}")
+    except Exception as exc:  # không để lỗi hiển thị làm hỏng luồng chính
+        print("[push_row]", exc, file=sys.stderr)
+
+
+def finalize_submission(sub_id, reason, answers=None, flag=False):
+    """Chấm điểm và khóa bài. Chỉ một luồng thành công (UPDATE ... WHERE status='in_progress')."""
+    with db(write=True) as c:
+        sub = c.execute("SELECT * FROM Submissions WHERE submission_id=?", (sub_id,)).fetchone()
+        if not sub or sub["status"] != "in_progress":
+            return False
+        sess = c.execute("SELECT * FROM ExamSessions WHERE session_id=?", (sub["session_id"],)).fetchone()
+        qs = load_questions(c, sess["exam_id"])
+        ans = sanitize_answers(answers, qs) if answers is not None else json.loads(sub["answers_json"] or "{}")
+        res = grade_all(qs, ans, sess["score_scale"])
+        cur = c.execute(
+            "UPDATE Submissions SET status='submitted', answers_json=?, score=?, correct_count=?, answered_count=?, "
+            "submitted_at=?, submit_reason=?, flagged=CASE WHEN ? THEN 1 ELSE flagged END "
+            "WHERE submission_id=? AND status='in_progress'",
+            (json.dumps(ans, ensure_ascii=False), res["score"], res["correct"], res["answered"],
+             time.time(), reason, 1 if flag else 0, sub_id))
+        if cur.rowcount == 0:
+            return False
+    push_row(sub_id)
+    if reason != "manual":
+        socketio.emit("force_submit", {"reason": reason, "label": SUBMIT_REASON_LABELS.get(reason, "")}, to=f"stu:{sub_id}")
+    return True
+
+
+def close_session(session_id):
+    with db(write=True) as c:
+        c.execute("UPDATE ExamSessions SET status='closed', closed_at=? WHERE session_id=? AND status!='closed'",
+                  (time.time(), session_id))
+        ids = [r[0] for r in c.execute(
+            "SELECT submission_id FROM Submissions WHERE session_id=? AND status='in_progress'", (session_id,)).fetchall()]
+    for i in ids:
+        finalize_submission(i, "room_closed")
+    socketio.emit("session_closed", {"session_id": session_id}, to=f"mon:{session_id}")
 
 
 # ---- tra cứu phiên làm bài theo mã phòng + token ----
@@ -867,7 +1301,167 @@ def api_submit():
         return jsonify(state_payload(c, sub, sess))
 
 
-# >>> [V2-04] Vy · Mô-đun 2: Ghi nhận vi phạm, Socket.IO, tiến trình nền thu bài <<<
+def handle_violation_event(op, data):
+    """Xử lý sự kiện giám sát từ trình duyệt thí sinh (dùng chung cho WebSocket và HTTP dự phòng)."""
+    if not isinstance(data, dict):
+        return {"ok": False, "error": "bad_request"}
+    eid = clean_line(data.get("eid"), 64)
+    if not eid:
+        return {"ok": False, "error": "bad_request"}
+
+    if op == "add":
+        vtype = data.get("type")
+        if vtype not in COUNTED_LABELS and vtype not in CLIENT_INFO_TYPES:
+            return {"ok": False, "error": "bad_type"}
+        info = vtype in INFO_LABELS
+        ago = to_float(data.get("ago_ms"), 0.0, 0, 600000) / 1000.0
+        force = False
+        with db(write=True) as c:
+            sub, sess = find_sub(c, data.get("room"), data.get("token"))
+            if not sub:
+                return {"ok": False, "error": "auth"}
+            if sub["status"] != "in_progress":
+                return {"ok": True, "finished": True}
+            sub_id, session_id = sub["submission_id"], sess["session_id"]
+            t = time.time()
+            cur = c.execute(
+                "INSERT OR IGNORE INTO ViolationLogs(submission_id, violation_type, occurred_at, duration_away_sec, event_id) "
+                "VALUES (?,?,?,0,?)", (sub_id, vtype, t - ago, eid))
+            dup = cur.rowcount == 0
+            if not dup and not info:
+                c.execute("UPDATE Submissions SET violation_count=violation_count+1, last_violation_at=? WHERE submission_id=?",
+                          (t, sub_id))
+            count = c.execute("SELECT violation_count FROM Submissions WHERE submission_id=?", (sub_id,)).fetchone()[0]
+            maxv = sess["max_violations"]
+            exceeded = count > maxv and not info
+            action = None
+            if exceeded:
+                action = "force" if sess["enforce_mode"] == "force" else "flag"
+                if not dup:
+                    c.execute("UPDATE Submissions SET flagged=1 WHERE submission_id=?", (sub_id,))
+                    force = action == "force"
+            name, code = sub["student_name"], sub["student_code"]
+        if not dup:
+            socketio.emit("alert", {"kind": "note" if info else "violation", "id": sub_id, "code": code, "name": name,
+                                    "type": vtype, "label": VIOLATION_LABELS[vtype], "count": count, "max": maxv,
+                                    "exceeded": exceeded, "action": action, "ts": t}, to=f"mon:{session_id}")
+            if force:
+                finalize_submission(sub_id, "violation", flag=True)
+            elif not info:
+                push_row(sub_id)
+        return {"ok": True, "count": count, "max": maxv, "exceeded": exceeded, "action": action, "dup": dup,
+                "info": info}
+
+    if op in ("return", "refine"):
+        with db(write=True) as c:
+            sub, _sess = find_sub(c, data.get("room"), data.get("token"))
+            if not sub:
+                return {"ok": False, "error": "auth"}
+            if op == "return":
+                dur = to_float(data.get("duration"), 0.0, 0, 86400)
+                c.execute("UPDATE ViolationLogs SET duration_away_sec=? WHERE submission_id=? AND event_id=?",
+                          (round(dur, 1), sub["submission_id"], eid))
+            else:
+                vtype = data.get("type")
+                if vtype in REFINE_TYPES:
+                    c.execute("UPDATE ViolationLogs SET violation_type=? WHERE submission_id=? AND event_id=?",
+                              (vtype, sub["submission_id"], eid))
+        return {"ok": True}
+    return {"ok": False, "error": "bad_op"}
+
+
+@app.post("/api/violation")
+def api_violation():
+    d = request.get_json(silent=True) or {}
+    return jsonify(handle_violation_event(str(d.get("op") or "add"), d))
+
+
+# ---- Socket.IO ----
+@socketio.on("monitor_join")
+def sio_monitor_join(data):
+    t = current_teacher()
+    if not t:
+        return {"ok": False, "error": "forbidden"}
+    sid = to_int((data or {}).get("session_id"), None, 1)
+    if sid is None:
+        return {"ok": False, "error": "bad_request"}
+    with db() as c:      # chỉ chủ phòng thi mới được nghe luồng giám sát của phòng đó
+        mine = c.execute("SELECT 1 FROM ExamSessions s JOIN Exams e ON e.exam_id=s.exam_id "
+                         "WHERE s.session_id=? AND e.teacher_id=?", (sid, t["teacher_id"])).fetchone()
+    if not mine:
+        return {"ok": False, "error": "forbidden"}
+    join_room(f"mon:{sid}")
+    return {"ok": True, "server_now": time.time()}
+
+
+@socketio.on("student_join")
+def sio_student_join(data):
+    data = data if isinstance(data, dict) else {}
+    with db() as c:
+        sub, sess = find_sub(c, data.get("room"), data.get("token"))
+        if not sub:
+            return {"ok": False, "error": "auth"}
+        sub_id, session_id = sub["submission_id"], sess["session_id"]
+    join_room(f"stu:{sub_id}")
+    join_room(f"room:{session_id}")
+    log_offline_gap(sub_id)
+    set_online(sub_id, request.sid)
+    push_row(sub_id)
+    return {"ok": True, "server_now": time.time()}
+
+
+@socketio.on("disconnect")
+def sio_disconnect(*_args):
+    sub_id = set_offline(request.sid)
+    if sub_id:
+        mark_offline_time(sub_id)
+        push_row(sub_id)
+
+
+@socketio.on("violation")
+def sio_violation(data):
+    return handle_violation_event("add", data)
+
+
+@socketio.on("violation_return")
+def sio_violation_return(data):
+    return handle_violation_event("return", data)
+
+
+@socketio.on("violation_refine")
+def sio_violation_refine(data):
+    return handle_violation_event("refine", data)
+
+
+# --------------------------------------------------------------------------- #
+# 8. TIẾN TRÌNH NỀN: TỰ ĐỘNG THU BÀI HẾT GIỜ, MỞ/ĐÓNG PHÒNG THEO LỊCH
+# --------------------------------------------------------------------------- #
+def watcher_tick():
+    t = time.time()
+    with db(write=True) as c:
+        c.execute("UPDATE ExamSessions SET status='open' WHERE status='scheduled' AND start_time<=?", (t,))
+        overdue = [r[0] for r in c.execute(
+            "SELECT s.submission_id FROM Submissions s JOIN ExamSessions e ON e.session_id=s.session_id "
+            "WHERE s.status='in_progress' AND (s.joined_at + e.duration_mins*60 + s.extra_seconds + ?) < ?",
+            (GRACE_SECONDS, t)).fetchall()]
+    for sub_id in overdue:
+        finalize_submission(sub_id, "timeout")
+    with db() as c:
+        due = [r[0] for r in c.execute(
+            "SELECT e.session_id FROM ExamSessions e WHERE e.status='open' AND e.entry_closes_at IS NOT NULL "
+            "AND e.entry_closes_at < ? AND NOT EXISTS "
+            "(SELECT 1 FROM Submissions s WHERE s.session_id=e.session_id AND s.status='in_progress')", (t,)).fetchall()]
+    for sid in due:
+        close_session(sid)
+
+
+def watcher_loop():
+    while True:
+        time.sleep(1.5)
+        try:
+            watcher_tick()
+        except Exception as exc:
+            print("[watcher]", exc, file=sys.stderr)
 
 
 # --------------------------------------------------------------------------- #
@@ -1541,10 +2135,512 @@ def teacher_template():
                      mimetype="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
 
 
-# >>> [V2-05] Vy · Mô-đun 2: Mở phòng, giám sát thời gian thực, thống kê, báo cáo, xuất Excel, khởi động <<<
+# --------------------------------------------------------------------------- #
+# 11. CẤU HÌNH LUẬT THI VÀ MỞ PHÒNG
+# --------------------------------------------------------------------------- #
+@app.get("/teacher/exam/<int:exam_id>/open")
+@teacher_required
+def exam_open_page(exam_id):
+    with db() as c:
+        exam = own_exam(c, exam_id)
+        qs = load_questions(c, exam_id)
+    qn, pts = len(qs), sum(q["points"] for q in qs)
+    sections = [{"n": sec["n"], "name": sec["name"], "count": len(sec["items"]),
+                 "points": round(sum(q["points"] for q in sec["items"]), 2)} for sec in group_sections(qs)]
+    return render_template("exam_open.html", exam=dict(exam), qn=qn, pts=pts, sections=sections)
 
 
-# >>> [V1-05] Vy · Mô-đun 1: reset_password_cli (--reset-password) <<<
+def gen_room_code(c):
+    alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+    for _ in range(50):
+        code = "".join(secrets.choice(alphabet) for _ in range(6))
+        if not c.execute("SELECT 1 FROM ExamSessions WHERE room_code=?", (code,)).fetchone():
+            return code
+    raise ApiError("Không tạo được mã phòng thi, hãy thử lại.", 500)
 
 
-# >>> [V2-06] Vy · Mô-đun 2: main(): khởi động máy chủ <<<
+@app.post("/api/teacher/exam/<int:exam_id>/session")
+@teacher_required
+def api_session_create(exam_id):
+    d = request.get_json(silent=True) or {}
+    duration = to_int(d.get("duration_mins"), None, 1, 600)
+    if duration is None:
+        raise ApiError("Thời gian làm bài phải từ 1 đến 600 phút.")
+    max_viol = to_int(d.get("max_violations"), None, 1, 50)
+    if max_viol is None:
+        raise ApiError("Số lần cảnh báo tối đa phải từ 1 đến 50.")
+    enforce = d.get("enforce_mode")
+    if enforce not in ("flag", "force"):
+        raise ApiError("Cách xử lý khi vượt ngưỡng không hợp lệ.")
+    show = d.get("show_result")
+    if show not in ("full", "score", "hidden"):
+        raise ApiError("Chế độ hiển thị kết quả không hợp lệ.")
+    scale = to_float(d.get("score_scale"), None, 1, 1000)
+    if scale is None:
+        raise ApiError("Thang điểm phải từ 1 đến 1000.")
+    entry_window = to_int(d.get("entry_window_mins"), 0, 0, 1440)
+    shuffle = 1 if d.get("shuffle") else 0
+    t = time.time()
+    start = t
+    sched = clean_line(d.get("schedule"), 32)
+    if sched:
+        try:
+            start = datetime.strptime(sched, "%Y-%m-%dT%H:%M").timestamp()
+        except ValueError:
+            raise ApiError("Giờ hẹn mở phòng không hợp lệ.")
+        if start <= t + 5:
+            start = t
+    status = "open" if start <= t else "scheduled"
+    entry_closes = (start + entry_window * 60) if entry_window > 0 else None
+    with db(write=True) as c:
+        own_exam(c, exam_id)
+        if c.execute("SELECT COUNT(*) FROM Questions WHERE exam_id=?", (exam_id,)).fetchone()[0] == 0:
+            raise ApiError("Đề thi chưa có câu hỏi nào, hãy thêm câu hỏi trước khi mở phòng.")
+        code = gen_room_code(c)
+        cur = c.execute(
+            "INSERT INTO ExamSessions(exam_id, room_code, duration_mins, shuffle_enabled, max_violations, enforce_mode, "
+            "show_result, score_scale, status, start_time, entry_closes_at, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+            (exam_id, code, duration, shuffle, max_viol, enforce, show, scale, status, start, entry_closes, t))
+        session_id = cur.lastrowid
+    return jsonify(ok=True, session_id=session_id, room=code, url=url_for("monitor_page", session_id=session_id))
+
+
+# --------------------------------------------------------------------------- #
+# 12. GIÁM SÁT THỜI GIAN THỰC
+# --------------------------------------------------------------------------- #
+def get_session_or_404(c, session_id):
+    """Phòng thi của giáo viên đang đăng nhập (phòng của người khác coi như không tồn tại)."""
+    sess = c.execute("SELECT s.* FROM ExamSessions s JOIN Exams e ON e.exam_id=s.exam_id "
+                     "WHERE s.session_id=? AND e.teacher_id=?", (session_id, tid())).fetchone()
+    if not sess:
+        raise ApiError("Không tìm thấy phòng thi (phòng không tồn tại hoặc không thuộc tài khoản của bạn).", 404)
+    return activate_if_due(c, sess)
+
+
+@app.get("/teacher/session/<int:session_id>")
+@teacher_required
+def monitor_page(session_id):
+    with db() as c:
+        sess = get_session_or_404(c, session_id)
+        exam = c.execute("SELECT * FROM Exams WHERE exam_id=?", (sess["exam_id"],)).fetchone()
+    ips = [] if PUBLIC_URL else (candidate_ips() or ["127.0.0.1"])
+    urls = {ip: room_url(sess["room_code"], ip) for ip in ips} if ips else {"": room_url(sess["room_code"])}
+    boot = {"session_id": session_id, "room": sess["room_code"], "max": sess["max_violations"],
+            "enforce": sess["enforce_mode"], "urls": urls, "ips": list(urls.keys())}
+    return render_template("monitor.html", sess=dict(sess), exam=dict(exam), boot=boot, urls=urls,
+                           main_url=next(iter(urls.values())), main_host=next(iter(urls.keys())),
+                           state=room_state(sess))
+
+
+@app.get("/teacher/session/<int:session_id>/qr.png")
+@teacher_required
+def session_qr(session_id):
+    host = clean_line(request.args.get("host", ""), 100)
+    if host and not re.fullmatch(r"[A-Za-z0-9.\-]{1,100}", host):
+        host = ""
+    with db() as c:
+        sess = get_session_or_404(c, session_id)
+    resp = send_file(make_qr_png(room_url(sess["room_code"], host or None)), mimetype="image/png", max_age=0)
+    resp.headers["Cache-Control"] = "no-store"
+    return resp
+
+
+@app.get("/api/teacher/session/<int:session_id>/state")
+@teacher_required
+def api_session_state(session_id):
+    with db() as c:
+        sess = get_session_or_404(c, session_id)
+        qn = question_count(c, sess["exam_id"])
+        subs = c.execute("SELECT * FROM Submissions WHERE session_id=? ORDER BY submission_id", (session_id,)).fetchall()
+        rows = [monitor_row(s, sess, qn) for s in subs]
+    return jsonify(ok=True, server_now=time.time(), students=rows,
+                   session={"status": sess["status"], "state": room_state(sess), "room": sess["room_code"],
+                            "max": sess["max_violations"], "entry_closes_at": sess["entry_closes_at"]})
+
+
+@app.get("/api/teacher/submission/<int:sub_id>/logs")
+@teacher_required
+def api_submission_logs(sub_id):
+    with db() as c:
+        sub = own_submission(c, sub_id)
+        logs = c.execute("SELECT * FROM ViolationLogs WHERE submission_id=? ORDER BY occurred_at, log_id", (sub_id,)).fetchall()
+    return jsonify(ok=True, name=sub["student_name"], code=sub["student_code"], logs=[
+        {"time": fmt_clock(r["occurred_at"]), "date": fmt_dt(r["occurred_at"]),
+         "type": r["violation_type"], "label": VIOLATION_LABELS.get(r["violation_type"], r["violation_type"]),
+         "away": r["duration_away_sec"]} for r in logs])
+
+
+def _get_sub_for_action(c, sub_id, need_running=True):
+    sub = own_submission(c, sub_id)
+    if need_running and sub["status"] != "in_progress":
+        raise ApiError("Thí sinh này đã nộp bài.", 409)
+    return sub
+
+
+@app.post("/api/teacher/submission/<int:sub_id>/message")
+@teacher_required
+def api_sub_message(sub_id):
+    text = clean_text((request.get_json(silent=True) or {}).get("text"), 500)
+    if not text:
+        raise ApiError("Hãy nhập nội dung thông điệp.")
+    with db() as c:
+        _get_sub_for_action(c, sub_id)
+    socketio.emit("message", {"text": text}, to=f"stu:{sub_id}")
+    return jsonify(ok=True)
+
+
+def _add_time(c, sub_id, seconds):
+    c.execute("UPDATE Submissions SET extra_seconds = extra_seconds + ? WHERE submission_id=? AND status='in_progress'",
+              (seconds, sub_id))
+    sub = c.execute("SELECT * FROM Submissions WHERE submission_id=?", (sub_id,)).fetchone()
+    sess = c.execute("SELECT * FROM ExamSessions WHERE session_id=?", (sub["session_id"],)).fetchone()
+    return deadline_of(sub, sess)
+
+
+@app.post("/api/teacher/submission/<int:sub_id>/add_time")
+@teacher_required
+def api_sub_add_time(sub_id):
+    minutes = to_int((request.get_json(silent=True) or {}).get("minutes"), None, 1, 180)
+    if minutes is None:
+        raise ApiError("Số phút cộng thêm phải từ 1 đến 180.")
+    with db(write=True) as c:
+        _get_sub_for_action(c, sub_id)
+        deadline = _add_time(c, sub_id, minutes * 60)
+    socketio.emit("time_update", {"deadline": deadline, "server_now": time.time(), "minutes": minutes}, to=f"stu:{sub_id}")
+    push_row(sub_id)
+    return jsonify(ok=True)
+
+
+@app.post("/api/teacher/submission/<int:sub_id>/force_submit")
+@teacher_required
+def api_sub_force(sub_id):
+    with db() as c:
+        _get_sub_for_action(c, sub_id)
+    finalize_submission(sub_id, "forced", flag=True)
+    return jsonify(ok=True)
+
+
+@app.post("/api/teacher/submission/<int:sub_id>/release")
+@teacher_required
+def api_sub_release(sub_id):
+    with db(write=True) as c:
+        _get_sub_for_action(c, sub_id)
+        c.execute("UPDATE Submissions SET token=NULL WHERE submission_id=?", (sub_id,))
+    socketio.emit("kicked", {"text": "Giám thị đã đặt lại phiên làm bài của bạn. Hãy nhập lại Mã số để tiếp tục."},
+                  to=f"stu:{sub_id}")
+    push_row(sub_id)
+    return jsonify(ok=True)
+
+
+@app.post("/api/teacher/session/<int:session_id>/broadcast")
+@teacher_required
+def api_session_broadcast(session_id):
+    text = clean_text((request.get_json(silent=True) or {}).get("text"), 500)
+    if not text:
+        raise ApiError("Hãy nhập nội dung thông điệp.")
+    with db() as c:
+        get_session_or_404(c, session_id)
+    socketio.emit("message", {"text": text}, to=f"room:{session_id}")
+    return jsonify(ok=True)
+
+
+@app.post("/api/teacher/session/<int:session_id>/add_time_all")
+@teacher_required
+def api_session_add_time_all(session_id):
+    minutes = to_int((request.get_json(silent=True) or {}).get("minutes"), None, 1, 180)
+    if minutes is None:
+        raise ApiError("Số phút cộng thêm phải từ 1 đến 180.")
+    updates = []
+    with db(write=True) as c:
+        get_session_or_404(c, session_id)
+        ids = [r[0] for r in c.execute("SELECT submission_id FROM Submissions WHERE session_id=? AND status='in_progress'",
+                                       (session_id,)).fetchall()]
+        for i in ids:
+            updates.append((i, _add_time(c, i, minutes * 60)))
+    for i, deadline in updates:
+        socketio.emit("time_update", {"deadline": deadline, "server_now": time.time(), "minutes": minutes}, to=f"stu:{i}")
+        push_row(i)
+    return jsonify(ok=True, count=len(updates))
+
+
+@app.post("/api/teacher/session/<int:session_id>/close")
+@teacher_required
+def api_session_close(session_id):
+    with db() as c:
+        get_session_or_404(c, session_id)
+    close_session(session_id)
+    return jsonify(ok=True)
+
+
+@app.post("/api/teacher/session/<int:session_id>/delete")
+@teacher_required
+def api_session_delete(session_id):
+    with db(write=True) as c:
+        sess = get_session_or_404(c, session_id)
+        if sess["status"] != "closed":
+            raise ApiError("Hãy đóng phòng thi trước khi xóa.", 409)
+        c.execute("DELETE FROM ExamSessions WHERE session_id=?", (session_id,))
+    return jsonify(ok=True)
+
+
+# --------------------------------------------------------------------------- #
+# 13. THỐNG KÊ, BÁO CÁO, XUẤT EXCEL
+# --------------------------------------------------------------------------- #
+def session_results(c, sess):
+    qs = load_questions(c, sess["exam_id"])
+    subs = c.execute("SELECT * FROM Submissions WHERE session_id=? ORDER BY joined_at, submission_id",
+                     (sess["session_id"],)).fetchall()
+    logs = {}
+    for r in c.execute("SELECT l.* FROM ViolationLogs l JOIN Submissions s ON s.submission_id=l.submission_id "
+                       "WHERE s.session_id=? ORDER BY l.occurred_at, l.log_id", (sess["session_id"],)).fetchall():
+        logs.setdefault(r["submission_id"], []).append(dict(r))
+    qstats = {q["question_id"]: {"attempted": 0, "answered": 0, "correct": 0} for q in qs}
+    students, scores = [], []
+    for s in subs:
+        done = s["status"] == "submitted"
+        if done:
+            ans = json.loads(s["answers_json"] or "{}")
+            g = grade_all(qs, ans, sess["score_scale"])
+            scores.append(s["score"] if s["score"] is not None else g["score"])
+            for qid, (_earned, answered, ok) in g["per"].items():
+                st = qstats[qid]
+                st["attempted"] += 1
+                st["answered"] += 1 if answered else 0
+                st["correct"] += 1 if ok else 0
+        lg = logs.get(s["submission_id"], [])
+        notes = "; ".join(
+            f"{fmt_clock(x['occurred_at'])} – {VIOLATION_LABELS.get(x['violation_type'], x['violation_type'])}"
+            + (f" ({x['duration_away_sec']:g} giây)" if x["duration_away_sec"] else "") for x in lg)
+        students.append({
+            "id": s["submission_id"], "code": s["student_code"], "name": s["student_name"], "klass": s["student_class"],
+            "joined_at": s["joined_at"], "submitted_at": s["submitted_at"], "done": done,
+            "duration_min": round((s["submitted_at"] - s["joined_at"]) / 60, 1) if done and s["submitted_at"] else None,
+            "score": s["score"] if done else None, "correct": s["correct_count"] if done else None,
+            "violations": s["violation_count"], "flagged": bool(s["flagged"]),
+            "reason": SUBMIT_REASON_LABELS.get(s["submit_reason"], "Đang làm bài" if not done else ""),
+            "notes": notes, "logs": lg,
+        })
+    scale = float(sess["score_scale"])
+    bins = [0] * 10
+    for sc in scores:
+        bins[min(int(sc / scale * 10), 9) if scale > 0 else 0] += 1
+    hist = [{"label": f"{i * scale / 10:g}–{(i + 1) * scale / 10:g}", "n": bins[i]} for i in range(10)]
+    qrows = []
+    for sec in group_sections(qs):
+        for no, q in enumerate(sec["items"], 1):
+            st = qstats[q["question_id"]]
+            pct = round(st["correct"] / st["attempted"] * 100, 1) if st["attempted"] else None
+            qrows.append({"sec": sec["n"], "sec_name": sec["name"], "no": no, "content": q["content"],
+                          "type": Q_TYPE_LABELS.get(q["q_type"], q["q_type"]),
+                          "attempted": st["attempted"], "correct": st["correct"], "pct": pct})
+    summary = {
+        "total": len(subs), "submitted": len(scores), "running": sum(1 for s in subs if s["status"] == "in_progress"),
+        "avg": round(sum(scores) / len(scores), 2) if scores else None,
+        "max": max(scores) if scores else None, "min": min(scores) if scores else None,
+        "violators": sum(1 for s in subs if s["violation_count"] > 0),
+        "flagged": sum(1 for s in subs if s["flagged"]),
+        "total_violations": sum(s["violation_count"] for s in subs),
+    }
+    return {"students": students, "questions": qrows, "hist": hist, "summary": summary,
+            "hist_max": max(bins) if bins and max(bins) > 0 else 1}
+
+
+@app.get("/teacher/session/<int:session_id>/report")
+@teacher_required
+def report_page(session_id):
+    with db() as c:
+        sess = get_session_or_404(c, session_id)
+        exam = c.execute("SELECT * FROM Exams WHERE exam_id=?", (sess["exam_id"],)).fetchone()
+        res = session_results(c, sess)
+    return render_template("report.html", sess=dict(sess), exam=dict(exam), res=res, state=room_state(sess))
+
+
+@app.get("/teacher/session/<int:session_id>/export.xlsx")
+@teacher_required
+def export_xlsx(session_id):
+    with db() as c:
+        sess = get_session_or_404(c, session_id)
+        exam = c.execute("SELECT * FROM Exams WHERE exam_id=?", (sess["exam_id"],)).fetchone()
+        res = session_results(c, sess)
+
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "Bảng điểm"
+    xl(ws, 1, 1, f"BIÊN BẢN THI: {exam['title']}")
+    ws["A1"].font = Font(bold=True, size=14)
+    xl(ws, 2, 1, f"Môn: {exam['subject']}  |  Mã phòng: {sess['room_code']}  |  Thời gian: {sess['duration_mins']} phút  |  "
+                 f"Thang điểm: {sess['score_scale']:g}  |  Mở lúc: {fmt_dt(sess['start_time'])}")
+    headers = ["STT", "Mã số", "Họ và tên", "Lớp", "Bắt đầu", "Kết thúc", "Thời gian làm (phút)", "Điểm",
+               "Số câu đúng", "Tổng số câu", "Số lần vi phạm", "Vi phạm nghiêm trọng", "Hình thức nộp",
+               "Nhật ký vi phạm"]
+    hr = 4
+    for i, h in enumerate(headers, 1):
+        xl(ws, hr, i, h)
+    style_header(ws, len(headers), hr)
+    total_q = len(res["questions"])
+    for n, s in enumerate(res["students"], 1):
+        r = hr + n
+        vals = [n, s["code"], s["name"], s["klass"], fmt_dt(s["joined_at"]), fmt_dt(s["submitted_at"]),
+                s["duration_min"], s["score"], s["correct"], total_q, s["violations"],
+                "Có" if s["flagged"] else "Không", s["reason"], s["notes"]]
+        for i, v in enumerate(vals, 1):
+            cell = xl(ws, r, i, v)
+            if i == 14:
+                cell.alignment = Alignment(wrap_text=True, vertical="top")
+    set_widths(ws, [6, 14, 28, 12, 20, 20, 14, 9, 11, 11, 12, 14, 30, 70])
+    ws.freeze_panes = ws.cell(row=hr + 1, column=4)
+
+    sm = res["summary"]
+    base = hr + len(res["students"]) + 2
+    for k, (label, val) in enumerate([
+            ("Số thí sinh", sm["total"]), ("Đã nộp bài", sm["submitted"]), ("Điểm trung bình", sm["avg"]),
+            ("Điểm cao nhất", sm["max"]), ("Điểm thấp nhất", sm["min"]), ("Số thí sinh có vi phạm", sm["violators"])]):
+        xl(ws, base + k, 2, label).font = Font(bold=True)
+        xl(ws, base + k, 3, val)
+
+    lg = wb.create_sheet("Nhật ký vi phạm")
+    h2 = ["Mã số", "Họ và tên", "Thời điểm", "Hành vi", "Thời gian rời trang (giây)"]
+    for i, h in enumerate(h2, 1):
+        xl(lg, 1, i, h)
+    style_header(lg, len(h2))
+    r = 2
+    for s in res["students"]:
+        for x in s["logs"]:
+            for i, v in enumerate([s["code"], s["name"], fmt_dt(x["occurred_at"]),
+                                   VIOLATION_LABELS.get(x["violation_type"], x["violation_type"]),
+                                   x["duration_away_sec"]], 1):
+                xl(lg, r, i, v)
+            r += 1
+    set_widths(lg, [14, 28, 20, 55, 22])
+    lg.freeze_panes = "A2"
+
+    qs = wb.create_sheet("Thống kê câu hỏi")
+    h3 = ["Phần", "Câu", "Nội dung", "Loại", "Số bài tính", "Số bài đúng", "Tỷ lệ đúng (%)"]
+    for i, h in enumerate(h3, 1):
+        xl(qs, 1, i, h)
+    style_header(qs, len(h3))
+    for r, q in enumerate(res["questions"], 2):
+        for i, v in enumerate([f"Phần {q['sec']}. {q['sec_name']}", q["no"], q["content"], q["type"], q["attempted"],
+                               q["correct"], q["pct"]], 1):
+            cell = xl(qs, r, i, v)
+            if i == 3:
+                cell.alignment = Alignment(wrap_text=True, vertical="top")
+    set_widths(qs, [34, 6, 70, 26, 12, 12, 14])
+    qs.freeze_panes = "A2"
+
+    buf = io.BytesIO()
+    wb.save(buf)
+    buf.seek(0)
+    return send_file(buf, as_attachment=True, download_name=f"bang_diem_{sess['room_code']}.xlsx",
+                     mimetype="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+
+
+# --------------------------------------------------------------------------- #
+# 14. KHỞI ĐỘNG
+# --------------------------------------------------------------------------- #
+def ensure_socketio_client():
+    """Bảo đảm có tệp socket.io client cục bộ để lớp học không có Internet vẫn chạy được."""
+    if SIO_LOCAL.exists():
+        return
+    try:
+        SIO_LOCAL.parent.mkdir(parents=True, exist_ok=True)
+        with urlopen(SIO_CDN, timeout=8) as resp:
+            SIO_LOCAL.write_bytes(resp.read())
+        print("  Đã tải thư viện socket.io client về static/js/.")
+    except Exception:
+        print("  (!) Chưa có static/js/socket.io.min.js và không tải được từ Internet; "
+              "trang sẽ dùng CDN nên máy thí sinh cần có Internet.")
+
+
+class _QuietClosedSocket(logging.Filter):
+    """Ẩn traceback vô hại khi trình duyệt thí sinh đóng kết nối WebSocket đột ngột (tắt tab, mất sóng)."""
+
+    def filter(self, record):
+        exc = record.exc_info[1] if record.exc_info else None
+        while exc is not None:
+            if exc.__class__.__name__ == "ConnectionClosed":
+                return False
+            exc = exc.__context__ or exc.__cause__
+        return True
+
+
+def pick_port(host, start):
+    for port in range(start, start + 30):
+        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            if os.name != "nt":      # tắt rồi chạy lại ngay: cổng còn ở trạng thái TIME_WAIT vẫn dùng được (như Werkzeug)
+                s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            s.bind((host, port))
+            return port
+        except OSError:
+            continue
+        finally:
+            s.close()
+    raise SystemExit(f"Không tìm được cổng trống từ {start} đến {start + 29}.")
+
+
+def reset_password_cli(username):
+    """python app.py --reset-password TEN_DANG_NHAP : quản trị viên đặt lại mật khẩu giáo viên ngay trên máy chủ."""
+    init_db()
+    username = clean_line(username, 60).lower()
+    with db() as c:
+        row = c.execute("SELECT * FROM Teachers WHERE username=?", (username,)).fetchone()
+    if not row:
+        raise SystemExit(f"Không có tài khoản «{username}».")
+    pw = getpass.getpass(f"Mật khẩu mới cho {username}: ")
+    if pw != getpass.getpass("Nhập lại mật khẩu mới: "):
+        raise SystemExit("Hai lần nhập không khớp.")
+    problem = validate_password(pw, username)
+    if problem:
+        raise SystemExit(problem)
+    with db(write=True) as c:
+        c.execute("UPDATE Teachers SET password_hash=? WHERE teacher_id=?",
+                  (generate_password_hash(pw, method=PW_METHOD), row["teacher_id"]))
+    print("Đã đặt lại mật khẩu.")
+
+
+def main():
+    global SERVER_PORT
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
+    parser = argparse.ArgumentParser(description=f"{APP_NAME} - hệ thống biên soạn đề và giám sát thi trực tuyến")
+    parser.add_argument("--host", default=os.environ.get("PYPROCTOR_HOST", "0.0.0.0"))
+    parser.add_argument("--port", type=int, default=to_int(os.environ.get("PYPROCTOR_PORT"), 5000))
+    parser.add_argument("--no-browser", action="store_true", help="không tự mở trình duyệt")
+    parser.add_argument("--reset-password", metavar="TEN_DANG_NHAP",
+                        help="đặt lại mật khẩu cho một tài khoản giáo viên (dùng khi quên mật khẩu) rồi thoát")
+    args = parser.parse_args()
+    if args.reset_password:
+        reset_password_cli(args.reset_password)
+        return
+
+    wlog = logging.getLogger("werkzeug")
+    wlog.setLevel(logging.WARNING)           # không in từng yêu cầu HTTP (lớp 40 em sẽ tràn màn hình), chỉ in cảnh báo/lỗi
+    wlog.addFilter(_QuietClosedSocket())
+    init_db()
+    print(f"=== {APP_NAME} ===")
+    ensure_socketio_client()
+    SERVER_PORT = pick_port(args.host, args.port)
+    threading.Thread(target=watcher_loop, name="watcher", daemon=True).start()
+
+    local = f"http://127.0.0.1:{SERVER_PORT}"
+    print(f"  Giáo viên đăng nhập : {local}/login")
+    if PUBLIC_URL:
+        print(f"  Địa chỉ công khai   : {PUBLIC_URL}")
+    else:
+        for ip in candidate_ips()[:3]:
+            print(f"  Thí sinh (cùng Wi-Fi): http://{ip}:{SERVER_PORT}/")
+    print(f"  Cơ sở dữ liệu       : {DB_PATH}")
+    if REGISTER_CODE:
+        print("  Đăng ký tài khoản giáo viên yêu cầu mã mời (PYPROCTOR_REGISTER_CODE).")
+    print("  Nhấn Ctrl+C để dừng. Nếu thí sinh không vào được, hãy cho phép Python qua tường lửa (Private network).")
+    if not args.no_browser:
+        threading.Timer(1.5, lambda: webbrowser.open(f"{local}/login")).start()
+    socketio.run(app, host=args.host, port=SERVER_PORT, debug=False, use_reloader=False, allow_unsafe_werkzeug=True)
+
+
+if __name__ == "__main__":
+    main()
