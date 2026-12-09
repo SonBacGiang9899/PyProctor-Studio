@@ -1,0 +1,87 @@
+{% extends "base.html" %}
+{% block title %}Phòng thi {{ boot.room }} - {{ app_name }}{% endblock %}
+{% block nav %}{% endblock %}
+{% block content %}
+<div id="netbar" class="hidden" style="position:fixed;top:0;left:0;right:0;z-index:300;background:#b91c1c;color:#fff;text-align:center;padding:4px;font-size:.85rem">Mất kết nối tới máy chủ - đang thử kết nối lại...</div>
+
+<div id="screen-loading" class="portal center"><p class="muted mt">Đang tải phòng thi...</p></div>
+
+<div id="screen-error" class="portal hidden">
+  <div class="card center">
+    <h2 id="err-title">Không thể vào phòng thi</h2>
+    <p id="err-text" class="muted"></p>
+    <button class="btn secondary" id="err-retry">Thử lại</button>
+  </div>
+</div>
+
+<div id="screen-welcome" class="portal hidden">
+  <div class="head">
+    <div class="small" style="opacity:.85">Phòng thi <b id="w-room"></b></div>
+    <h1 id="w-title"></h1>
+    <div id="w-subject" style="opacity:.9"></div>
+    <div class="chips" id="w-chips"></div>
+  </div>
+  <div id="w-status"></div>
+  <div class="card hidden" id="w-formcard">
+    <p id="w-desc" class="pre muted"></p>
+    <div class="field"><label for="f-code">Mã số học sinh / sinh viên *</label>
+      <input type="text" id="f-code" maxlength="30" autocomplete="off" autocapitalize="characters"></div>
+    <div class="field"><label for="f-name">Họ và tên *</label>
+      <input type="text" id="f-name" maxlength="60" autocomplete="off"></div>
+    <div class="field"><label for="f-class">Lớp (nếu có)</label>
+      <input type="text" id="f-class" maxlength="30" autocomplete="off"></div>
+    <div class="rules mb" id="w-rules"></div>
+    <label class="check mb"><input type="checkbox" id="f-agree"> <span>Tôi đã đọc và đồng ý với quy định giám sát phòng thi.</span></label>
+    <div id="w-error" class="alert err hidden"></div>
+    <button class="btn block lg" id="btn-start" disabled>Bắt đầu làm bài</button>
+  </div>
+</div>
+
+<div id="screen-exam" class="hidden exam-lock">
+  <div class="examtop">
+    <div class="timer" id="timer">--:--</div>
+    <div class="grow"><div class="who" id="who"></div><div class="small" id="progress"></div></div>
+    <span class="guard" id="guard">● Đang giám sát</span>
+    <span class="small" id="savestate" style="color:#94a3b8"></span>
+  </div>
+  <div class="qwrap">
+    <div class="qnav" id="qnav"></div>
+    <div class="qcard" id="qbody"></div>
+  </div>
+  <div class="qfoot"><div class="in">
+    <button class="btn secondary" id="btn-prev">← Câu trước</button>
+    <div class="sp" id="qpos"></div>
+    <button class="btn secondary" id="btn-next">Câu sau →</button>
+    <button class="btn ok" id="btn-submit">Nộp bài</button>
+  </div></div>
+</div>
+
+<div id="screen-result" class="portal hidden"></div>
+
+<div id="curtain" class="hidden"><div class="msg">🔒 Nội dung bài thi đang được ẩn<br>
+  <span class="small" style="font-weight:400">Hệ thống phát hiện thao tác bất thường (rời trang, chụp/in màn hình hoặc mở công cụ nhà phát triển).
+  Hãy quay lại cửa sổ bài thi và bấm «Tôi đã hiểu» để tiếp tục.</span></div></div>
+
+<div class="modal" id="modal-warn" style="z-index:250"><div class="box sm">
+  <h2 style="color:#b91c1c">⚠ Cảnh báo vi phạm</h2>
+  <div id="warn-body"></div>
+  <div class="actions"><button class="btn" id="warn-ok">Tôi đã hiểu, tiếp tục làm bài</button></div>
+</div></div>
+
+<div class="modal" id="modal-confirm" style="z-index:240"><div class="box sm">
+  <h2>Nộp bài?</h2>
+  <div id="confirm-body"></div>
+  <div class="actions"><button class="btn secondary" id="confirm-no">Quay lại làm bài</button><button class="btn ok" id="confirm-yes">Nộp bài</button></div>
+</div></div>
+
+<div class="modal" id="modal-info" style="z-index:260"><div class="box sm">
+  <h2 id="info-title">Thông báo</h2>
+  <div id="info-body" class="pre"></div>
+  <div class="actions"><button class="btn" id="info-ok">Đã hiểu</button></div>
+</div></div>
+{% endblock %}
+{% block scripts %}
+<script type="application/json" id="boot">{{ boot|tojson }}</script>
+<script src="{{ sio_url }}"></script>
+<script src="{{ url_for('static', filename='js/student.js') }}"></script>
+{% endblock %}

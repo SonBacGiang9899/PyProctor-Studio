@@ -447,7 +447,80 @@ def grade_all(questions, answers, scale):
             "correct": correct, "answered": answered, "per": per}
 
 
-# >>> [S2-01] Sơn · Mô-đun 2: Làm sạch đáp án và thuật toán đảo đề cá nhân hóa <<<
+def sanitize_answers(raw, questions):
+    """Chỉ giữ lại các câu trả lời hợp lệ, đúng kiểu, đúng phạm vi."""
+    out = {}
+    if not isinstance(raw, dict):
+        return out
+    for q in questions:
+        key = str(q["question_id"])
+        if key not in raw:
+            continue
+        v = raw[key]
+        n = len(q["options"])
+        if q["q_type"] in ("single", "truefalse"):
+            if isinstance(v, int) and not isinstance(v, bool) and 0 <= v < n:
+                out[key] = v
+        elif q["q_type"] == "tfgroup":
+            if isinstance(v, dict):
+                vals = {}
+                for k in range(n):
+                    x = v.get(str(k))
+                    if isinstance(x, int) and not isinstance(x, bool) and x in (0, 1):
+                        vals[str(k)] = x
+                if vals:
+                    out[key] = vals
+        elif q["q_type"] == "multiple":
+            if isinstance(v, list):
+                vals = sorted({x for x in v if isinstance(x, int) and not isinstance(x, bool) and 0 <= x < n})
+                if vals:
+                    out[key] = vals
+        else:
+            if isinstance(v, str):
+                s = re.sub(r"\s+", " ", clean_text(v, 500)).strip()
+                if s:
+                    out[key] = s
+    return out
+
+
+def make_layout(questions, shuffle):
+    """Bố cục riêng cho từng thí sinh. Các phần luôn theo thứ tự 1 -> 2 -> 3;
+    nếu bật đảo đề thì chỉ đảo thứ tự câu TRONG từng phần (và đảo phương án A-D của câu trắc nghiệm)."""
+    rng = random.SystemRandom()
+    order = []
+    for sec in group_sections(questions):
+        ids = [q["question_id"] for q in sec["items"]]
+        if shuffle:
+            rng.shuffle(ids)
+        order.extend(ids)
+    omap = {}
+    for q in questions:
+        idx = list(range(len(q["options"])))
+        if shuffle and q["q_type"] in ("single", "multiple"):
+            rng.shuffle(idx)
+        omap[str(q["question_id"])] = idx
+    return {"q": order, "o": omap}
+
+
+def student_questions(questions, layout):
+    """Danh sách câu hỏi gửi cho thí sinh, đã gắn số phần (sec) và số câu trong phần (no)."""
+    by_id = {q["question_id"]: q for q in questions}
+    items = []
+    for qid in layout.get("q", []):
+        q = by_id.get(qid)
+        if not q:
+            continue
+        order = layout.get("o", {}).get(str(qid), list(range(len(q["options"]))))
+        opts = [{"oid": i, "text": q["options"][i]} for i in order if 0 <= i < len(q["options"])]
+        items.append({"id": qid, "type": q["q_type"], "content": q["content"],
+                      "image": media_url(q["image_file"]), "points": q["points"], "options": opts})
+    out = []
+    # group_sections giữ thứ tự tương đối đã đảo trong từng phần, đồng thời "sửa" cả bố cục cũ lưu từ phiên bản trước
+    for sec in group_sections(items, lambda x: x["type"]):
+        for no, it in enumerate(sec["items"], 1):
+            it["sec"], it["sec_name"], it["sec_hint"], it["no"] = sec["n"], sec["name"], sec["hint"], no
+            out.append(it)
+    return out
 
 
 # >>> [V2-01] Vy · Mô-đun 2: Đồng hồ phòng thi: deadline_of, room_state, activate_if_due <<<
@@ -491,25 +564,426 @@ def own_question(c, qid):
     return row
 
 
-# >>> [S1-01] Sơn · Mô-đun 1: own_submission (chặn truy cập chéo bài làm) <<<
+def own_submission(c, sub_id):
+    row = c.execute("SELECT x.* FROM Submissions x JOIN ExamSessions s ON s.session_id=x.session_id "
+                    "JOIN Exams e ON e.exam_id=s.exam_id WHERE x.submission_id=? AND e.teacher_id=?",
+                    (sub_id, tid())).fetchone()
+    if not row:
+        raise ApiError("Không tìm thấy thí sinh.", 404)
+    return row
 
 
 # >>> [V1-04] Vy · Mô-đun 1: Chống dò mật khẩu (throttle) và tiêu đề bảo mật HTTP <<<
 
 
-# >>> [S1-02] Sơn · Mô-đun 1: Xử lý lỗi 401/403/404/413/500 (trang error.html) <<<
+@app.errorhandler(ApiError)
+def handle_api_error(e):
+    if request.path.startswith("/api/"):
+        return jsonify(ok=False, error=e.message, **e.extra), e.status
+    titles = {401: "Cần đăng nhập", 403: "Không có quyền truy cập", 404: "Không tìm thấy"}
+    return render_template("error.html", code=e.status, title=titles.get(e.status, "Có lỗi xảy ra"),
+                           message=e.message), e.status
+
+
+def _http_error(code, title, message):
+    if request.path.startswith("/api/"):
+        return jsonify(ok=False, error=message), code
+    return render_template("error.html", code=code, title=title, message=message), code
+
+
+@app.errorhandler(404)
+def err404(_e):
+    return _http_error(404, "Không tìm thấy trang", "Đường dẫn không tồn tại hoặc đã bị xóa.")
+
+
+@app.errorhandler(413)
+def err413(_e):
+    return _http_error(413, "Tệp quá lớn", f"Dung lượng tải lên tối đa là {MAX_UPLOAD_MB} MB.")
+
+
+@app.errorhandler(500)
+def err500(_e):
+    return _http_error(500, "Lỗi máy chủ", "Đã xảy ra lỗi không mong muốn. Xem cửa sổ dòng lệnh để biết chi tiết.")
 
 
 # >>> [V2-03] Vy · Mô-đun 2: Theo dõi trực tuyến, monitor_row, finalize_submission, close_session <<<
 
 
-# >>> [S2-02] Sơn · Mô-đun 2: find_sub, result_payload, state_payload và API thí sinh (vào phòng, lưu, đồng bộ, nộp) <<<
+# ---- tra cứu phiên làm bài theo mã phòng + token ----
+def find_sub(c, room, token):
+    room = clean_line(room, 16).upper()
+    token = clean_line(token, 64)
+    if not room or not token:
+        return None, None
+    sess = c.execute("SELECT * FROM ExamSessions WHERE room_code=?", (room,)).fetchone()
+    if not sess:
+        return None, None
+    sub = c.execute("SELECT * FROM Submissions WHERE session_id=? AND token=?", (sess["session_id"], token)).fetchone()
+    if not sub:
+        return None, None
+    return sub, sess
+
+
+def result_payload(c, sub, sess):
+    mode = sess["show_result"]
+    published = mode != "hidden" or sess["status"] == "closed"
+    qs = load_questions(c, sess["exam_id"])
+    out = {
+        "published": published, "reason": sub["submit_reason"],
+        "reason_label": SUBMIT_REASON_LABELS.get(sub["submit_reason"], ""),
+        "flagged": bool(sub["flagged"]), "violations": sub["violation_count"],
+        "total_questions": len(qs), "answered": sub["answered_count"], "mode": mode,
+    }
+    if not published:
+        out["message"] = "Bài làm đã được ghi nhận. Điểm số và đáp án sẽ được công bố khi giám thị kết thúc ca thi."
+        return out
+    out.update({"score": sub["score"], "scale": sess["score_scale"], "correct": sub["correct_count"]})
+    if mode in ("full", "hidden"):
+        answers = json.loads(sub["answers_json"] or "{}")
+        layout = json.loads(sub["layout_json"] or "{}")
+        by_id = {q["question_id"]: q for q in qs}
+        details = []
+        for item in student_questions(qs, layout):
+            q = by_id[item["id"]]
+            a = answers.get(str(q["question_id"]))
+            earned, answered, ok = grade_question(q, a)
+            d = {"content": q["content"], "type": q["q_type"], "image": item["image"], "points": q["points"],
+                 "earned": earned, "correct": ok, "answered": answered,
+                 "sec": item["sec"], "sec_name": item["sec_name"], "no": item["no"]}
+            if q["q_type"] == "short":
+                d["given"] = a if isinstance(a, str) else ""
+                d["accepted"] = q["correct"]
+            elif q["q_type"] == "tfgroup":
+                given = a if isinstance(a, dict) else {}
+                d["statements"] = [{"text": o["text"], "chosen": given.get(str(o["oid"])),
+                                    "correct": q["correct"][o["oid"]],
+                                    "right": given.get(str(o["oid"])) == q["correct"][o["oid"]]}
+                                   for o in item["options"]]
+                d["right_count"] = sum(1 for x in d["statements"] if x["right"])
+            else:
+                chosen = [a] if isinstance(a, int) else (a if isinstance(a, list) else [])
+                right = {q["correct"]} if isinstance(q["correct"], int) else set(q["correct"])
+                d["options"] = [{"text": o["text"], "chosen": o["oid"] in chosen, "correct": o["oid"] in right}
+                                for o in item["options"]]
+            details.append(d)
+        out["details"] = details
+    return out
+
+
+def state_payload(c, sub, sess):
+    exam = c.execute("SELECT * FROM Exams WHERE exam_id=?", (sess["exam_id"],)).fetchone()
+    payload = {
+        "ok": True, "token": sub["token"], "server_now": time.time(),
+        "student": {"code": sub["student_code"], "name": sub["student_name"], "klass": sub["student_class"]},
+        "exam": {"title": exam["title"], "subject": exam["subject"], "description": exam["description"]},
+        "max_violations": sess["max_violations"], "enforce_mode": sess["enforce_mode"],
+        "violations": sub["violation_count"], "flagged": bool(sub["flagged"]),
+        "room_state": room_state(sess),
+    }
+    if sub["status"] == "in_progress":
+        qs = load_questions(c, sess["exam_id"])
+        payload.update({
+            "state": "in_progress",
+            "deadline": deadline_of(sub, sess),
+            "answers": json.loads(sub["answers_json"] or "{}"),
+            "questions": student_questions(qs, json.loads(sub["layout_json"] or "{}")),
+        })
+    else:
+        payload.update({"state": "submitted", "result": result_payload(c, sub, sess)})
+    return payload
+
+
+# --------------------------------------------------------------------------- #
+# 7. API THÍ SINH
+# --------------------------------------------------------------------------- #
+def normalize_code(raw):
+    s = clean_line(raw, 40).upper()
+    if not s:
+        raise ApiError("Vui lòng nhập Mã số học sinh/sinh viên.")
+    if not re.fullmatch(r"[\w.\-/]{1,30}", s):
+        raise ApiError("Mã số chỉ gồm chữ, số và các ký tự . _ - / (tối đa 30 ký tự).")
+    return s
+
+
+def enter_room(room, code, name, klass, token, resume_only=False):
+    """Vào phòng thi mới, hoặc tiếp tục bài đang làm dở (bằng token của đúng thiết bị đó)."""
+    room = clean_line(room, 16).upper()
+    token = clean_line(token, 64)
+    with db(write=True) as c:
+        sess = c.execute("SELECT * FROM ExamSessions WHERE room_code=?", (room,)).fetchone()
+        if not sess:
+            raise ApiError("Mã phòng thi không tồn tại.", 404, code="no_room")
+        sess = activate_if_due(c, sess)
+        sub = None
+        if token:
+            sub = c.execute("SELECT * FROM Submissions WHERE session_id=? AND token=?",
+                            (sess["session_id"], token)).fetchone()
+        if sub is None:
+            if resume_only:
+                raise ApiError("Phiên làm bài không còn hiệu lực. Hãy nhập lại thông tin để vào phòng thi.", 401, code="auth")
+            existing = c.execute("SELECT * FROM Submissions WHERE session_id=? AND student_code=?",
+                                 (sess["session_id"], code)).fetchone()
+            if existing:
+                if existing["status"] != "in_progress":
+                    raise ApiError("Mã số này đã nộp bài trong phiên thi hiện tại.", 409, code="already_submitted")
+                if existing["token"] is None:  # giám thị đã mở khóa thiết bị
+                    new_token = secrets.token_urlsafe(24)
+                    c.execute("UPDATE Submissions SET token=? WHERE submission_id=?", (new_token, existing["submission_id"]))
+                    sub = c.execute("SELECT * FROM Submissions WHERE submission_id=?", (existing["submission_id"],)).fetchone()
+                else:
+                    socketio.emit("alert", {"kind": "duplicate", "id": existing["submission_id"], "code": code,
+                                            "name": existing["student_name"], "ts": time.time()},
+                                  to=f"mon:{sess['session_id']}")
+                    raise ApiError("Mã số này đang được dùng để làm bài trên một thiết bị khác. "
+                                   "Nếu bạn bị mất kết nối hoặc đổi thiết bị, hãy báo giám thị để được mở khóa.",
+                                   409, code="duplicate")
+            else:
+                st = room_state(sess)
+                if st == "scheduled":
+                    raise ApiError("Phòng thi chưa đến giờ mở.", 403, code="scheduled")
+                if st == "closed":
+                    raise ApiError("Phòng thi đã đóng.", 403, code="closed")
+                if st == "entry_closed":
+                    raise ApiError("Đã hết thời gian cho phép vào phòng thi.", 403, code="entry_closed")
+                qs = load_questions(c, sess["exam_id"])
+                if not qs:
+                    raise ApiError("Đề thi chưa có câu hỏi.", 400)
+                layout = make_layout(qs, bool(sess["shuffle_enabled"]))
+                cur = c.execute(
+                    "INSERT INTO Submissions(session_id, student_code, student_name, student_class, token, layout_json, joined_at) "
+                    "VALUES (?,?,?,?,?,?,?)",
+                    (sess["session_id"], code, name, klass, secrets.token_urlsafe(24),
+                     json.dumps(layout), time.time()))
+                sub = c.execute("SELECT * FROM Submissions WHERE submission_id=?", (cur.lastrowid,)).fetchone()
+        payload = state_payload(c, sub, sess)
+        sub_id = sub["submission_id"]
+    push_row(sub_id)
+    return payload
+
+
+@app.get("/media/<name>")
+def media(name):
+    if not re.fullmatch(r"[a-f0-9]{32}\.(png|jpg|gif|webp)", name):
+        return _http_error(404, "Không tìm thấy", "Tệp không tồn tại.")
+    return send_from_directory(str(UPLOAD_DIR), name, max_age=3600)
+
+
+@app.get("/")
+def home():
+    return render_template("home.html")
+
+
+@app.get("/r/<code>")
+def room_page(code):
+    code = clean_line(code, 16).upper()
+    return render_template("join.html", boot={"room": code})
+
+
+@app.get("/api/room/<code>")
+def api_room(code):
+    code = clean_line(code, 16).upper()
+    with db() as c:
+        sess = c.execute("SELECT * FROM ExamSessions WHERE room_code=?", (code,)).fetchone()
+        if not sess:
+            raise ApiError("Mã phòng thi không tồn tại.", 404, code="no_room")
+        exam = c.execute("SELECT * FROM Exams WHERE exam_id=?", (sess["exam_id"],)).fetchone()
+        qn = question_count(c, sess["exam_id"])
+    return jsonify(ok=True, room=code, state=room_state(sess), server_now=time.time(),
+                   starts_at=sess["start_time"], entry_closes_at=sess["entry_closes_at"],
+                   exam={"title": exam["title"], "subject": exam["subject"], "grade_class": exam["grade_class"],
+                         "description": exam["description"], "question_count": qn,
+                         "duration_mins": sess["duration_mins"], "max_violations": sess["max_violations"],
+                         "enforce_mode": sess["enforce_mode"], "shuffle": bool(sess["shuffle_enabled"]),
+                         "show_result": sess["show_result"]})
+
+
+@app.post("/api/join")
+def api_join():
+    d = request.get_json(silent=True) or {}
+    code = normalize_code(d.get("student_code"))
+    name = clean_line(d.get("student_name"), 60)
+    if len(name) < 2:
+        raise ApiError("Vui lòng nhập Họ và tên (ít nhất 2 ký tự).")
+    klass = clean_line(d.get("student_class"), 30)
+    return jsonify(enter_room(d.get("room"), code, name, klass, d.get("token")))
+
+
+@app.post("/api/resume")
+def api_resume():
+    d = request.get_json(silent=True) or {}
+    return jsonify(enter_room(d.get("room"), None, None, None, d.get("token"), resume_only=True))
+
+
+@app.post("/api/save")
+def api_save():
+    d = request.get_json(silent=True) or {}
+    with db(write=True) as c:
+        sub, sess = find_sub(c, d.get("room"), d.get("token"))
+        if not sub:
+            raise ApiError("Phiên làm bài không hợp lệ hoặc đã bị giám thị đặt lại.", 401, code="auth")
+        t = time.time()
+        if sub["status"] != "in_progress":
+            return jsonify(ok=True, finished=True, server_now=t)
+        if t > deadline_of(sub, sess) + GRACE_SECONDS:
+            return jsonify(ok=True, expired=True, server_now=t)
+        qs = load_questions(c, sess["exam_id"])
+        ans = sanitize_answers(d.get("answers"), qs)
+        answered = sum(1 for q in qs if grade_question(q, ans.get(str(q["question_id"])))[1])
+        c.execute("UPDATE Submissions SET answers_json=?, answered_count=? WHERE submission_id=?",
+                  (json.dumps(ans, ensure_ascii=False), answered, sub["submission_id"]))
+        deadline = deadline_of(sub, sess)
+        sub_id = sub["submission_id"]
+    push_row(sub_id)
+    return jsonify(ok=True, answered=answered, deadline=deadline, server_now=t)
+
+
+@app.post("/api/sync")
+def api_sync():
+    d = request.get_json(silent=True) or {}
+    with db() as c:
+        sub, sess = find_sub(c, d.get("room"), d.get("token"))
+        if not sub:
+            raise ApiError("Phiên làm bài không hợp lệ hoặc đã bị giám thị đặt lại.", 401, code="auth")
+        return jsonify(ok=True, status=sub["status"], deadline=deadline_of(sub, sess), server_now=time.time(),
+                       violations=sub["violation_count"], room_state=room_state(sess))
+
+
+@app.post("/api/submit")
+def api_submit():
+    d = request.get_json(silent=True) or {}
+    with db() as c:
+        sub, sess = find_sub(c, d.get("room"), d.get("token"))
+        if not sub:
+            raise ApiError("Phiên làm bài không hợp lệ hoặc đã bị giám thị đặt lại.", 401, code="auth")
+        in_time = time.time() <= deadline_of(sub, sess) + GRACE_SECONDS
+        sub_id, in_progress = sub["submission_id"], sub["status"] == "in_progress"
+        room, token = sess["room_code"], sub["token"]
+    if in_progress:
+        finalize_submission(sub_id, "manual" if in_time else "timeout", d.get("answers") if in_time else None)
+    with db() as c:
+        sub, sess = find_sub(c, room, token)
+        if not sub:
+            raise ApiError("Phiên làm bài không hợp lệ.", 401, code="auth")
+        return jsonify(state_payload(c, sub, sess))
 
 
 # >>> [V2-04] Vy · Mô-đun 2: Ghi nhận vi phạm, Socket.IO, tiến trình nền thu bài <<<
 
 
-# >>> [S1-03] Sơn · Mô-đun 1: safe_next, validate_password, đăng nhập, đăng ký, đăng xuất <<<
+# --------------------------------------------------------------------------- #
+# 9. KHU VỰC GIÁO VIÊN: ĐĂNG NHẬP (khi có PIN), TRANG CHỦ
+# --------------------------------------------------------------------------- #
+def safe_next(nxt):
+    nxt = nxt or ""
+    if not nxt.startswith("/") or nxt.startswith("//") or nxt.startswith("/\\"):
+        return "/teacher"
+    return nxt
+
+
+def start_login(teacher_id):
+    """Mở phiên đăng nhập mới (xóa phiên cũ để chống session fixation)."""
+    session.clear()
+    session["tid"] = teacher_id
+    session.permanent = True
+    get_csrf()
+    g.pop("_teacher", None)
+
+
+def validate_password(pw, username=""):
+    if len(pw) < PASSWORD_MIN:
+        return f"Mật khẩu cần có ít nhất {PASSWORD_MIN} ký tự."
+    if len(pw) > PASSWORD_MAX:
+        return f"Mật khẩu tối đa {PASSWORD_MAX} ký tự."
+    if username and pw.lower() == username.lower():
+        return "Mật khẩu không được trùng với tên đăng nhập."
+    if pw.isdigit() or len(set(pw)) < 3:
+        return "Mật khẩu quá dễ đoán, hãy trộn chữ và số."
+    return ""
+
+
+@app.route("/login", methods=["GET", "POST"])
+def login():
+    nxt = safe_next(request.values.get("next", ""))
+    if current_teacher():
+        return redirect(nxt)
+    error, username = "", ""
+    if request.method == "POST":
+        username = clean_line(request.form.get("username"), 60).lower()
+        password = request.form.get("password", "")
+        ip = client_ip()
+        if not check_csrf():
+            error = "Phiên làm việc đã hết hạn, hãy thử lại."
+        elif (wait := throttle_wait(ip, username)):
+            error = f"Đăng nhập sai quá nhiều lần. Hãy thử lại sau khoảng {wait // 60 + 1} phút."
+        else:
+            with db() as c:
+                row = c.execute("SELECT * FROM Teachers WHERE username=?", (username,)).fetchone()
+            ok = False
+            if len(password) <= PASSWORD_MAX:
+                ok = check_password_hash(row["password_hash"] if row else DUMMY_HASH, password) and row is not None
+            if ok:
+                throttle_clear(ip, username)
+                with db(write=True) as c:
+                    c.execute("UPDATE Teachers SET last_login_at=? WHERE teacher_id=?", (time.time(), row["teacher_id"]))
+                start_login(row["teacher_id"])
+                return redirect(nxt)
+            throttle_fail(ip, username)
+            time.sleep(0.6)
+            error = "Sai tên đăng nhập hoặc mật khẩu."
+    return render_template("login.html", error=error, next=nxt, username=username, form_csrf=get_csrf())
+
+
+@app.route("/register", methods=["GET", "POST"])
+def register():
+    if current_teacher():
+        return redirect(url_for("teacher_home"))
+    error = ""
+    form = {"full_name": "", "school": "", "username": ""}
+    if request.method == "POST":
+        form = {"full_name": clean_line(request.form.get("full_name"), 80),
+                "school": clean_line(request.form.get("school"), 100),
+                "username": clean_line(request.form.get("username"), 60).lower()}
+        pw, pw2 = request.form.get("password", ""), request.form.get("password2", "")
+        code = request.form.get("invite", "")
+        if not check_csrf():
+            error = "Phiên làm việc đã hết hạn, hãy thử lại."
+        elif len(form["full_name"]) < 2:
+            error = "Vui lòng nhập họ và tên giáo viên."
+        elif not USERNAME_RE.fullmatch(form["username"]):
+            error = "Tên đăng nhập gồm 3–60 ký tự: chữ thường không dấu, số và các ký tự . _ - @ +"
+        elif validate_password(pw, form["username"]):
+            error = validate_password(pw, form["username"])
+        elif pw != pw2:
+            error = "Hai lần nhập mật khẩu không khớp."
+        elif REGISTER_CODE and not hmac.compare_digest(code.encode("utf-8"), REGISTER_CODE.encode("utf-8")):
+            error = "Mã mời đăng ký không đúng. Hãy hỏi quản trị viên của trường."
+        elif register_throttled(client_ip()):
+            error = "Bạn đã tạo quá nhiều tài khoản trong thời gian ngắn. Hãy thử lại sau."
+        else:
+            try:
+                with db(write=True) as c:
+                    first = c.execute("SELECT COUNT(*) FROM Teachers").fetchone()[0] == 0
+                    cur = c.execute("INSERT INTO Teachers(username, full_name, school, password_hash, created_at) "
+                                    "VALUES (?,?,?,?,?)",
+                                    (form["username"], form["full_name"], form["school"],
+                                     generate_password_hash(pw, method=PW_METHOD), time.time()))
+                    new_id = cur.lastrowid
+                    if first:       # dữ liệu từ bản một-giáo-viên cũ được giao cho tài khoản đầu tiên
+                        c.execute("UPDATE Exams SET teacher_id=? WHERE teacher_id IS NULL", (new_id,))
+            except sqlite3.IntegrityError:
+                error = "Tên đăng nhập này đã có người dùng, hãy chọn tên khác."
+            else:
+                start_login(new_id)
+                return redirect(url_for("teacher_home"))
+    return render_template("register.html", error=error, form=form, form_csrf=get_csrf(),
+                           need_code=bool(REGISTER_CODE))
+
+
+@app.post("/logout")
+def logout():
+    if check_csrf():
+        session.clear()
+    return redirect(url_for("home"))
 
 
 @app.route("/account", methods=["GET", "POST"])
