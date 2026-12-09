@@ -1,0 +1,72 @@
+{% extends "base.html" %}
+{% block title %}Báo cáo phòng {{ sess.room_code }} - {{ app_name }}{% endblock %}
+{% block content %}
+{% set sm = res.summary %}
+<div class="container">
+  <div class="row between mb">
+    <div>
+      <a href="/teacher" class="small">← Quay lại</a> · <a href="/teacher/session/{{ sess.session_id }}" class="small">Màn hình giám sát</a>
+      <h1>Báo cáo kết quả: {{ exam.title }}</h1>
+      <div class="muted small">Phòng {{ sess.room_code }} · mở lúc {{ sess.start_time|dt }} · {{ sess.duration_mins }} phút · thang điểm {{ '%g'|format(sess.score_scale) }}
+        {% if state == 'closed' %}<span class="badge b-gray">Đã đóng</span>{% else %}<span class="badge b-ok">Phòng chưa đóng</span>{% endif %}</div>
+    </div>
+    <a class="btn ok lg" href="/teacher/session/{{ sess.session_id }}/export.xlsx">⬇ Xuất biên bản Excel (.xlsx)</a>
+  </div>
+  {% if sm.running %}<div class="alert warn">Còn {{ sm.running }} thí sinh đang làm bài — thống kê chỉ tính các bài đã nộp.</div>{% endif %}
+
+  <div class="grid c4 mb">
+    <div class="stat"><div class="n">{{ sm.total }}</div><div class="t">Thí sinh tham gia</div></div>
+    <div class="stat s-done"><div class="n">{{ sm.submitted }}</div><div class="t">Đã nộp bài</div></div>
+    <div class="stat s-ok"><div class="n">{{ sm.avg if sm.avg is not none else '–' }}</div><div class="t">Điểm trung bình</div></div>
+    <div class="stat s-warn"><div class="n">{{ sm.violators }}</div><div class="t">Thí sinh có vi phạm ({{ sm.total_violations }} lần)</div></div>
+  </div>
+  <div class="grid c2 mb">
+    <div class="stat"><div class="n">{{ sm.max if sm.max is not none else '–' }}</div><div class="t">Điểm cao nhất</div></div>
+    <div class="stat"><div class="n">{{ sm.min if sm.min is not none else '–' }}</div><div class="t">Điểm thấp nhất</div></div>
+  </div>
+
+  <div class="card">
+    <h2>Phổ điểm</h2>
+    <div class="hist">
+      {% for h in res.hist %}<div class="col"><b>{{ h.n if h.n else '' }}</b><i style="height:{{ (h.n / res.hist_max * 100)|round(1) }}%"></i></div>{% endfor %}
+    </div>
+    <div class="hist-labels">{% for h in res.hist %}<span>{{ h.label }}</span>{% endfor %}</div>
+  </div>
+
+  <div class="card">
+    <h2>Bảng điểm &amp; vi phạm</h2>
+    <div class="table-wrap"><table>
+      <thead><tr><th>#</th><th>Mã số</th><th>Họ và tên</th><th>Lớp</th><th>Thời gian làm</th><th>Điểm</th><th>Đúng</th><th>Vi phạm</th><th>Hình thức nộp</th></tr></thead>
+      <tbody>
+      {% for s in res.students %}
+      <tr>
+        <td>{{ loop.index }}</td><td>{{ s.code }}</td><td>{{ s.name }}</td><td>{{ s.klass }}</td>
+        <td class="nowrap">{% if s.duration_min is not none %}{{ s.duration_min }} phút{% else %}–{% endif %}</td>
+        <td><b>{{ s.score if s.score is not none else '–' }}</b></td>
+        <td>{% if s.correct is not none %}{{ s.correct }}/{{ res.questions|length }}{% else %}–{% endif %}</td>
+        <td>{% if s.violations %}<span class="badge {{ 'b-danger' if s.flagged else 'b-warn' }}">{{ s.violations }} lần{{ ' · nghiêm trọng' if s.flagged else '' }}</span>{% else %}<span class="muted">0</span>{% endif %}
+          {% if s.logs %}<details><summary class="small">Nhật ký ({{ s.logs|length }})</summary><div class="small">{% for x in s.logs %}<div>{{ x.occurred_at|clock }} – {{ vlabels.get(x.violation_type, x.violation_type) }}{% if x.duration_away_sec %} ({{ '%g'|format(x.duration_away_sec) }} giây){% endif %}</div>{% endfor %}</div></details>{% endif %}</td>
+        <td class="small">{{ s.reason }}</td>
+      </tr>
+      {% else %}
+      <tr><td colspan="9" class="center muted">Chưa có thí sinh nào.</td></tr>
+      {% endfor %}
+      </tbody></table></div>
+  </div>
+
+  <div class="card">
+    <h2>Tỷ lệ làm đúng theo từng câu hỏi</h2>
+    <p class="muted small">Câu có tỷ lệ đúng thấp là nội dung nhiều học sinh còn yếu, nên giảng lại.</p>
+    <div class="table-wrap"><table>
+      <thead><tr><th>Câu</th><th>Nội dung</th><th>Loại</th><th>Đúng / Số bài</th><th style="min-width:160px">Tỷ lệ đúng</th></tr></thead>
+      <tbody>
+      {% for q in res.questions %}
+      {% if loop.first or loop.previtem.sec != q.sec %}<tr><td colspan="5" style="background:#eef2ff;font-weight:700">Phần {{ q.sec }}. {{ q.sec_name }}</td></tr>{% endif %}
+      <tr><td>{{ q.no }}</td><td class="pre">{{ q.content[:140] }}{{ '…' if q.content|length > 140 else '' }}</td><td class="small">{{ q.type }}</td>
+        <td>{{ q.correct }}/{{ q.attempted }}</td>
+        <td>{% if q.pct is not none %}<div class="bar"><i style="width:{{ q.pct }}%;background:{{ '#dc2626' if q.pct < 40 else ('#d97706' if q.pct < 70 else '#16a34a') }}"></i></div> {{ q.pct }}%{% else %}–{% endif %}</td></tr>
+      {% endfor %}
+      </tbody></table></div>
+  </div>
+</div>
+{% endblock %}
