@@ -1,0 +1,17 @@
+{% extends "base.html" %}
+{% block title %}{{ app_name }}{% endblock %}
+{% block content %}
+<div class="container narrow">
+  <div class="card" style="max-width:480px;margin:7vh auto 0">
+    <h1>🛡️ {{ app_name }}</h1>
+    <p class="muted">Nhập mã phòng thi do giáo viên cung cấp (hoặc quét mã QR) để vào làm bài.</p>
+    <div class="field"><label for="room">Mã phòng thi</label>
+      <input type="text" id="room" maxlength="12" autocomplete="off" autocapitalize="characters" placeholder="Ví dụ: K7M2QX" style="font-size:1.4rem;letter-spacing:.2em;text-transform:uppercase;text-align:center"></div>
+    <button class="btn block lg" id="go">Vào phòng thi</button>
+    <p class="center mt small">{% if teacher %}<a href="/teacher">→ Khu vực giáo viên ({{ teacher.full_name }})</a>{% else %}Bạn là giáo viên? <a href="/login">Đăng nhập</a> hoặc <a href="/register">đăng ký</a>{% endif %}</p>
+  </div>
+</div>
+{% endblock %}
+{% block scripts %}
+<script src="{{ url_for('static', filename='js/home.js') }}"></script>
+{% endblock %}
