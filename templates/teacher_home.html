@@ -1,0 +1,87 @@
+{% extends "base.html" %}
+{% block title %}Quản lý đề thi - {{ app_name }}{% endblock %}
+{% block content %}
+<div class="container">
+  <div class="row between mb">
+    <div><h1 style="margin-bottom:2px">Quản lý đề thi &amp; phòng thi</h1>
+      <div class="muted small">Xin chào, <b>{{ teacher.full_name }}</b>{% if teacher.school %} · {{ teacher.school }}{% endif %} — dữ liệu dưới đây chỉ thuộc tài khoản của bạn.</div></div>
+    <div class="row">
+      <a class="btn secondary" href="/teacher/template.xlsx">⬇ Tải file Excel mẫu</a>
+      <button class="btn secondary" id="btn-import">📥 Nhập đề từ Excel/CSV</button>
+      <button class="btn" id="btn-new">＋ Tạo đề mới</button>
+    </div>
+  </div>
+
+  <div class="card">
+    <h2>Kho đề thi ({{ exams|length }})</h2>
+    {% if not exams %}<p class="muted">Chưa có đề thi nào. Hãy bấm «Tạo đề mới» hoặc nhập nhanh từ tệp Excel.</p>{% endif %}
+    {% for e in exams %}
+    <div class="exam-card">
+      <div>
+        <a href="/teacher/exam/{{ e.exam_id }}"><strong>{{ e.title }}</strong></a>
+        <div class="muted small">{{ e.subject or 'Chưa nhập môn' }}{% if e.grade_class %} · {{ e.grade_class }}{% endif %} · {{ e.q_count }} câu · đã dùng {{ e.s_count }} lần · tạo {{ e.created_at|dt(false) }}</div>
+      </div>
+      <div class="btn-grp">
+        {% if e.q_count > 0 %}<a class="btn sm ok" href="/teacher/exam/{{ e.exam_id }}/open">▶ Mở phòng thi</a>{% endif %}
+        <a class="btn sm secondary" href="/teacher/exam/{{ e.exam_id }}">✎ Soạn câu hỏi</a>
+        <button class="btn sm secondary" data-act="clone" data-id="{{ e.exam_id }}">⧉ Nhân bản</button>
+        <button class="btn sm danger" data-act="delete-exam" data-id="{{ e.exam_id }}" data-title="{{ e.title }}">Xóa</button>
+      </div>
+    </div>
+    {% endfor %}
+  </div>
+
+  <div class="card">
+    <h2>Phòng thi gần đây</h2>
+    {% if not sessions %}<p class="muted">Chưa có phòng thi nào.</p>{% else %}
+    <div class="table-wrap"><table>
+      <thead><tr><th>Mã phòng</th><th>Đề thi</th><th>Trạng thái</th><th>Mở lúc</th><th>Thí sinh</th><th></th></tr></thead>
+      <tbody>
+      {% for s in sessions %}
+      <tr>
+        <td><b style="font-family:ui-monospace,Consolas,monospace;letter-spacing:.1em">{{ s.room_code }}</b></td>
+        <td>{{ s.title }}<div class="muted small">{{ s.subject }}</div></td>
+        <td>{% if s.state == 'open' %}<span class="badge b-ok">Đang mở</span>
+            {% elif s.state == 'scheduled' %}<span class="badge b-info">Hẹn giờ</span>
+            {% elif s.state == 'entry_closed' %}<span class="badge b-warn">Đã khóa cửa vào</span>
+            {% else %}<span class="badge b-gray">Đã đóng</span>{% endif %}</td>
+        <td class="nowrap">{{ s.start_time|dt(false) }}</td>
+        <td>{{ s.n_sub }}{% if s.n_run %} <span class="muted small">({{ s.n_run }} đang làm)</span>{% endif %}</td>
+        <td><div class="btn-grp">
+          <a class="btn sm" href="/teacher/session/{{ s.session_id }}">Giám sát</a>
+          <a class="btn sm secondary" href="/teacher/session/{{ s.session_id }}/report">Báo cáo</a>
+          {% if s.status == 'closed' %}<button class="btn sm danger" data-act="delete-session" data-id="{{ s.session_id }}">Xóa</button>{% endif %}
+        </div></td>
+      </tr>
+      {% endfor %}
+      </tbody></table></div>
+    {% endif %}
+  </div>
+</div>
+
+<div class="modal" id="m-new"><div class="box">
+  <h2>Tạo đề thi mới</h2>
+  <div class="field"><label for="n-title">Tên kỳ thi / bài kiểm tra *</label><input type="text" id="n-title" maxlength="200"></div>
+  <div class="grid c2">
+    <div class="field"><label for="n-subject">Môn học</label><input type="text" id="n-subject" maxlength="100"></div>
+    <div class="field"><label for="n-class">Lớp / Khối</label><input type="text" id="n-class" maxlength="100"></div>
+  </div>
+  <div class="field"><label for="n-desc">Mô tả / hướng dẫn làm bài</label><textarea id="n-desc" maxlength="3000"></textarea></div>
+  <div class="actions"><button class="btn secondary" data-close>Hủy</button><button class="btn" id="n-save">Tạo đề</button></div>
+</div></div>
+
+<div class="modal" id="m-import"><div class="box">
+  <h2>Nhập đề từ Excel / CSV</h2>
+  <p class="muted small">Dùng đúng biểu mẫu chuẩn (bấm «Tải file Excel mẫu»). Hệ thống kiểm tra từng dòng; nếu có lỗi sẽ không nhập câu nào.</p>
+  <div class="field"><label for="i-file">Tệp (.xlsx hoặc .csv) *</label><input type="file" id="i-file" accept=".xlsx,.xlsm,.csv,.txt"></div>
+  <div class="grid c2">
+    <div class="field"><label for="i-title">Tên đề thi (để trống = lấy theo tên tệp)</label><input type="text" id="i-title" maxlength="200"></div>
+    <div class="field"><label for="i-subject">Môn học</label><input type="text" id="i-subject" maxlength="100"></div>
+  </div>
+  <div id="i-error" class="alert err hidden"></div>
+  <div class="actions"><button class="btn secondary" data-close>Hủy</button><button class="btn" id="i-go">Nhập đề</button></div>
+</div></div>
+{% endblock %}
+{% block scripts %}
+<script src="{{ url_for('static', filename='js/teacher.js') }}"></script>
+{% endblock %}

@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{% block title %}{{ app_name }}{% endblock %}</title>
+{% if teacher %}<meta name="csrf" content="{{ csrf_token }}">{% endif %}
+<link rel="stylesheet" href="{{ url_for('static', filename='css/app.css') }}">
+</head>
+<body>
+{% block nav %}
+<div class="topbar"><div class="in">
+  <a class="brand" href="/">🛡️ {{ app_name }}</a>
+  {% if teacher %}<a href="/teacher">Đề thi &amp; Phòng thi</a>{% endif %}
+  <span class="sp"></span>
+  {% if teacher %}
+    <a href="/account" class="who" title="Tài khoản của tôi">👤 {{ teacher.full_name }}</a>
+    <form method="post" action="/logout" class="inline-form">
+      <input type="hidden" name="_csrf" value="{{ csrf_token }}">
+      <button type="submit" class="linkbtn">Đăng xuất</button>
+    </form>
+  {% else %}
+    <a href="/login">Đăng nhập giáo viên</a>
+  {% endif %}
+</div></div>
+{% endblock %}
+{% block content %}{% endblock %}
+<div id="toasts"></div>
+<script src="{{ url_for('static', filename='js/common.js') }}"></script>
+{% block scripts %}{% endblock %}
+</body>
+</html>

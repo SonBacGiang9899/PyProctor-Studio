@@ -1,0 +1,123 @@
+{% extends "base.html" %}
+{% block title %}{{ exam.title }} - Soạn đề{% endblock %}
+{% block content %}
+<div class="container">
+  <div class="row between mb">
+    <div><a href="/teacher" class="small">← Quay lại kho đề</a><h1>Soạn đề thi</h1></div>
+    <div class="row">
+      {% if questions %}<a class="btn ok" href="/teacher/exam/{{ exam.exam_id }}/open">▶ Mở phòng thi</a>{% endif %}
+      <button class="btn secondary" id="btn-clone">⧉ Nhân bản đề</button>
+    </div>
+  </div>
+
+  {% if locked %}
+  <div class="alert warn"><b>Đề này đã được dùng trong phòng thi</b> nên các câu hỏi bị khóa để kết quả cũ luôn chính xác. Bấm «Nhân bản đề» để tạo bản sao rồi chỉnh sửa.</div>
+  {% endif %}
+
+  <div class="card">
+    <h2>Thông tin đề thi</h2>
+    <div class="grid c3">
+      <div class="field"><label for="e-title">Tên kỳ thi *</label><input type="text" id="e-title" maxlength="200" value="{{ exam.title }}"></div>
+      <div class="field"><label for="e-subject">Môn học</label><input type="text" id="e-subject" maxlength="100" value="{{ exam.subject }}"></div>
+      <div class="field"><label for="e-class">Lớp / Khối</label><input type="text" id="e-class" maxlength="100" value="{{ exam.grade_class }}"></div>
+    </div>
+    <div class="field"><label for="e-desc">Mô tả / hướng dẫn làm bài</label><textarea id="e-desc" maxlength="3000">{{ exam.description }}</textarea></div>
+    <button class="btn" id="e-save">Lưu thông tin</button>
+  </div>
+
+  <div class="card">
+    <div class="row between mb">
+      <h2 style="margin:0">Câu hỏi ({{ questions|length }})</h2>
+      {% if not locked %}
+      <div class="row">
+        <button class="btn secondary" id="btn-import">📥 Thêm từ Excel/CSV</button>
+        <button class="btn" id="btn-addq">＋ Thêm câu hỏi</button>
+      </div>
+      {% endif %}
+    </div>
+    {% if not questions %}<p class="muted">Chưa có câu hỏi. Bấm «Thêm câu hỏi» hoặc nhập nhanh từ Excel.</p>
+    {% else %}<p class="muted small">Đề tự chia thành các phần theo loại câu: <b>Phần 1</b> Trắc nghiệm → <b>Phần 2</b> Lựa chọn đúng/sai → <b>Phần 3</b> Tự luận. Mỗi phần đánh số Câu 1, 2, 3…; phần nào chưa có câu hỏi sẽ không hiện. Nút ↑ ↓ đổi thứ tự câu trong cùng một phần.</p>{% endif %}
+    {% for sec in sections %}
+    <div class="secbar"><b>Phần {{ sec.n }}. {{ sec.name }}</b><span class="muted small"> — {{ sec['items']|length }} câu · {{ '%g'|format(sec.points) }} điểm gốc</span></div>
+    {% for q in sec['items'] %}
+    <div class="q-item">
+      <div class="qhead">
+        <span class="qno">Câu {{ loop.index }}</span>
+        <span class="badge b-info">{{ q.type_label }}</span>
+        <span class="badge b-gray">{{ '%g'|format(q.points) }} điểm</span>
+        <span style="flex:1"></span>
+        {% if not locked %}
+        <button class="btn sm secondary" data-act="up" data-id="{{ q.question_id }}" {% if loop.first %}disabled{% endif %} title="Lên">↑</button>
+        <button class="btn sm secondary" data-act="down" data-id="{{ q.question_id }}" {% if loop.last %}disabled{% endif %} title="Xuống">↓</button>
+        <button class="btn sm secondary" data-act="edit" data-id="{{ q.question_id }}">✎ Sửa</button>
+        <button class="btn sm danger" data-act="del" data-id="{{ q.question_id }}">Xóa</button>
+        {% endif %}
+      </div>
+      <div class="pre">{{ q.content }}</div>
+      {% if q.image %}<img src="{{ q.image }}" alt="Hình minh họa">{% endif %}
+      {% if q.q_type in ('single', 'multiple') %}
+        {% set right = [q.correct] if q.correct is number else q.correct %}
+        <ul>{% for o in q.options %}<li class="{{ 'right-ans' if loop.index0 in right else '' }}">{{ 'ABCDEF'[loop.index0] }}. {{ o }}{% if loop.index0 in right %} ✓{% endif %}</li>{% endfor %}</ul>
+      {% elif q.q_type == 'tfgroup' %}
+        <ul>{% for o in q.options %}<li class="{{ 'right-ans' if q.correct[loop.index0] == 1 else '' }}">{{ 'abcdef'[loop.index0] }}) {{ o }} — <b>{{ 'Đúng' if q.correct[loop.index0] == 1 else 'Sai' }}</b></li>{% endfor %}</ul>
+      {% elif q.q_type == 'truefalse' %}
+        <div class="small">Đáp án đúng: <b>{{ 'Đúng' if q.correct == 0 else 'Sai' }}</b></div>
+      {% else %}
+        <div class="small">Đáp án chấp nhận: <b>{{ q.correct|join('  |  ') }}</b></div>
+      {% endif %}
+    </div>
+    {% endfor %}
+    {% endfor %}
+  </div>
+</div>
+
+<div class="modal" id="qm"><div class="box wide">
+  <h2 id="qm-title">Thêm câu hỏi</h2>
+  <div class="grid c2">
+    <div class="field"><label for="q-type">Loại câu hỏi</label>
+      <select id="q-type">
+        <option value="single">Trắc nghiệm 1 đáp án đúng</option>
+        <option value="tfgroup">Điền Đúng / Sai (nhiều ý)</option>
+        <option value="short">Điền đáp án ngắn / tự luận ngắn</option>
+      </select></div>
+    <div class="field"><label for="q-points">Điểm của câu</label><input type="number" id="q-points" min="0.25" max="100" step="0.25" value="1"></div>
+  </div>
+  <div class="field"><label for="q-content">Nội dung câu hỏi *</label><textarea id="q-content" maxlength="5000" style="min-height:100px"></textarea></div>
+  <div class="field"><label for="q-image">Hình ảnh minh họa (PNG/JPG/GIF/WEBP, tối đa 5 MB)</label>
+    <input type="file" id="q-image" accept="image/png,image/jpeg,image/gif,image/webp">
+    <div id="q-img-current" class="hidden mt"><img id="q-img-prev" alt="" style="max-width:220px;max-height:150px;border-radius:8px;border:1px solid var(--border)">
+      <label class="check small"><input type="checkbox" id="q-img-remove"> Xóa ảnh hiện tại</label></div></div>
+  <div id="sec-choice">
+    <label>Các phương án <span class="muted small" id="choice-hint"></span></label>
+    <div id="q-opts"></div>
+    <button class="btn sm secondary" id="q-add-opt" type="button">＋ Thêm phương án</button>
+  </div>
+  <div id="sec-group" class="hidden">
+    <label>Các ý (lời giải) và đáp án Đúng/Sai của từng ý</label>
+    <div class="hint mb">Nhập đề bài ở ô «Nội dung câu hỏi». Mỗi ý bên dưới là một lời giải/nhận định; hãy trộn ý đúng và ý sai (ý gây nhiễu) để học sinh phải tự giải rồi đối chiếu, chọn Đúng hoặc Sai cho từng ý.</div>
+    <div id="g-opts"></div>
+    <button class="btn sm secondary" id="g-add" type="button">＋ Thêm ý</button>
+    <div class="hint mt">Chấm điểm: câu có 4 ý được 10% / 25% / 50% / 100% điểm của câu khi đúng 1 / 2 / 3 / 4 ý; câu có số ý khác 4 chấm theo tỷ lệ số ý đúng.</div>
+  </div>
+  <div id="sec-short" class="hidden">
+    <label for="q-short">Các đáp án được chấp nhận (mỗi dòng một đáp án)</label>
+    <textarea id="q-short" maxlength="2000"></textarea>
+    <div class="hint">Không phân biệt hoa/thường; số thập phân dùng dấu , hoặc . đều được.</div>
+  </div>
+  <div id="q-error" class="alert err hidden mt"></div>
+  <div class="actions"><button class="btn secondary" data-close>Hủy</button><button class="btn" id="q-save">Lưu câu hỏi</button></div>
+</div></div>
+
+<div class="modal" id="m-import"><div class="box">
+  <h2>Thêm câu hỏi từ Excel / CSV</h2>
+  <p class="muted small">Các câu hỏi trong tệp sẽ được nối vào cuối đề này. Nếu có lỗi định dạng, sẽ không nhập câu nào.</p>
+  <div class="field"><label for="i-file">Tệp (.xlsx hoặc .csv)</label><input type="file" id="i-file" accept=".xlsx,.xlsm,.csv,.txt"></div>
+  <p class="small"><a href="/teacher/template.xlsx">⬇ Tải file Excel mẫu</a></p>
+  <div id="i-error" class="alert err hidden"></div>
+  <div class="actions"><button class="btn secondary" data-close>Hủy</button><button class="btn" id="i-go">Nhập câu hỏi</button></div>
+</div></div>
+{% endblock %}
+{% block scripts %}
+<script type="application/json" id="boot">{{ boot|tojson }}</script>
+<script src="{{ url_for('static', filename='js/editor.js') }}"></script>
+{% endblock %}
